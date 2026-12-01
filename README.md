@@ -75,3 +75,8 @@ If you want to recover deleted files, stop using the card first and do not run t
 ## Standalone .exe
 
 Run `build_exe.bat` on a Windows PC (needs Python once). It uses PyInstaller to make `dist\2pctSDinfo.exe`: a single file that needs no Python, asks for administrator rights on start, and uses the emblem icon. Unsigned exes that touch raw disks are sometimes flagged by antivirus; add an exception if that happens.
+
+
+## Android app (root)
+
+`android/` holds an Android app (needs a rooted phone/tablet): lists removable SD cards / USB drives, Validate (same fake-capacity check as the Windows tab, with backup and restore), read-speed test, and write / verify / read image files. Build with `gradle -p android :app:assembleDebug` or let the GitHub Action "Build Android APK" produce `app-debug.apk`. Unmount the drive in Android's storage settings before testing it. Internal storage and anything holding /data or /system is refused.
