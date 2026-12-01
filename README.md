@@ -70,3 +70,8 @@ Versions are written v1.0, v1.1, v1.2, v1.3 ... The current file is `2pctSDinfo_
 ## Warning
 
 If you want to recover deleted files, stop using the card first and do not run the integrity test. It writes to free space and can overwrite deleted data.
+
+
+## Standalone .exe
+
+Run `build_exe.bat` on a Windows PC (needs Python once). It uses PyInstaller to make `dist\2pctSDinfo.exe`: a single file that needs no Python, asks for administrator rights on start, and uses the emblem icon. Unsigned exes that touch raw disks are sometimes flagged by antivirus; add an exception if that happens.
