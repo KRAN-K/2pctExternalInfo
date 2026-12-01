@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.12  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.13  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.12.py
-CLI:   python 2pctSDinfo_v1.12.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.13.py
+CLI:   python 2pctSDinfo_v1.13.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,17 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.12"
+APP_VERSION = "1.13"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.13", "2026-11-30", [
+        "Runs on Raspberry Pi OS / Linux: device list, Test & Info, Recover, Disk Imager, Validate and the Pi tab work on /dev/sdX and /dev/mmcblkX (asks for the administrator password with pkexec)",
+        "Linux safety: the disk that holds / or /boot is protected; the card's partitions are unmounted before raw writes; eject uses udisksctl / eject",
+        "Partitions tab is still Windows-only (use GParted on Linux); install_pi.sh installs the program with a menu entry",
+    ]),
     ("1.12", "2026-11-30", [
         "New Validate tab (like Gibson's ValiDrive): saves the data at hundreds or thousands of spots across the whole drive, writes random data, reads it back in shuffled order and puts your data back - shows a colour map, the estimated real capacity and write/read latency",
         "Catches drives that wrap around (data lands on an earlier spot) or silently drop writes; unusually slow spots are flagged",
@@ -197,6 +202,11 @@ $out | ConvertTo-Json -Compress
 def list_drives():
     """Return list of (letter, description) for drives; removable first."""
     drives = []
+    if not IS_WIN:
+        try:
+            return list_drives_linux()
+        except Exception:
+            return []
     if IS_WIN:
         try:
             cmd = ["powershell", "-NoProfile", "-Command",
@@ -1115,6 +1125,8 @@ def hash_file(path, progress=None, stop=None):
 
 def resolve_disk(letter):
     """Windows: drive letter -> physical disk details with safety verdict."""
+    if not IS_WIN:
+        return resolve_disk_linux(letter)
     letter = letter.strip().rstrip("\\/:").upper()
     if not (IS_WIN and len(letter) == 1 and letter.isalpha()):
         raise ValueError("Pick a drive letter such as E:")
@@ -1146,6 +1158,7 @@ class LockedDisk:
 
     def __enter__(self):
         if not IS_WIN:
+            unmount_all(self.letters)
             return self
         import ctypes
         import msvcrt
@@ -1173,6 +1186,12 @@ class LockedDisk:
 
 def _refresh_partitions(f):
     if not IS_WIN:
+        try:
+            import fcntl
+            os.fsync(f.fileno())
+            fcntl.ioctl(f.fileno(), 0x125F)               # BLKRRPART: re-read the partition table
+        except Exception:
+            pass
         return
     try:
         import ctypes
@@ -1199,7 +1218,7 @@ def write_image(img, target, letters=(), verify=True, log=print, progress=None, 
     log(f"Writing {fmt_size(size)} to {target} ...")
     src_hash = hashlib.sha256()
     t0 = time.time()
-    locked = LockedDisk(list(letters)) if (IS_WIN and letters) else None
+    locked = LockedDisk(list(letters)) if letters else None
     if locked:
         locked.__enter__()
     try:
@@ -1289,7 +1308,10 @@ def list_devices():
     if fake:
         return json.loads(fake)
     if not IS_WIN:
-        return []
+        try:
+            return list_devices_linux()
+        except Exception:
+            return []
     raw = subprocess.run(["powershell", "-NoProfile", "-Command", PS_DEVICES], capture_output=True,
                          text=True, timeout=90, creationflags=hidden_flags()).stdout
     data = json.loads(raw) if raw.strip() else []
@@ -1400,6 +1422,8 @@ ConvertTo-Json -InputObject $res -Depth 4 -Compress
 def list_partitions(number):
     """Partition table of one disk plus the unallocated gaps ('segments')."""
     fake = os.environ.get("SDCC_FAKE_PARTS")
+    if not IS_WIN and not fake:
+        raise RuntimeError("Partition editing is Windows-only in this version. On Raspberry Pi OS use GParted or 'sudo parted'.")
     if fake:
         info = json.loads(fake)[str(number)]
     else:
@@ -1529,7 +1553,7 @@ def wipe_disk(path, letters=(), log=print, progress=None, stop=None):
     rd = RawReader(path)
     size = rd.size
     rd.close()
-    locked = LockedDisk(list(letters)) if (IS_WIN and letters) else None
+    locked = LockedDisk(list(letters)) if letters else None
     if locked:
         locked.__enter__()
     t0 = time.time()
@@ -1642,6 +1666,8 @@ def op_clean(disk):
 
 def eject_disk(number, letters, log=print):
     """Safely remove a removable disk: shell eject for each volume, then fall back to taking it offline."""
+    if not IS_WIN:
+        return eject_linux(number, letters, log)
     letters = [l.upper() for l in letters]
     for L in letters:
         try:
@@ -1663,6 +1689,173 @@ def eject_disk(number, letters, log=print):
     except RuntimeError as e:
         raise RuntimeError("Could not eject: something is still using the drive. Close Explorer windows, "
                            "backup tools and anything reading it, then try again. (%s)" % e)
+
+
+# ----------------------------------------------------------------------------
+# LINUX / RASPBERRY PI OS BACKEND  (lsblk based; same dict shapes as the Windows code)
+# ----------------------------------------------------------------------------
+def drive_key(dev):
+    """What identifies a drive in the drop-downs: the letter on Windows, the mount point / device path on Linux."""
+    return dev[:1] if IS_WIN else dev
+
+
+def disk_path(n):
+    return "\\\\.\\PhysicalDrive%d" % int(n) if IS_WIN else "/dev/" + str(n)
+
+
+def confirm_kind():
+    return "the drive letter" if IS_WIN else "the disk name"
+
+
+def confirm_word(dev, info):
+    return dev[0] if IS_WIN else str(info["number"])
+
+
+def _lsblk():
+    out = subprocess.run(["lsblk", "-J", "-b", "-o", "NAME,PATH,PKNAME,TYPE,SIZE,MODEL,TRAN,RM,FSTYPE,LABEL,MOUNTPOINTS,HOTPLUG"],
+                         capture_output=True, text=True, timeout=30).stdout
+    return json.loads(out).get("blockdevices", [])
+
+
+def _linux_disks():
+    """[(disk dict, [partition dicts])] for every whole disk."""
+    res = []
+    for d in _lsblk():
+        if d.get("type") != "disk" or str(d.get("name", "")).startswith(("loop", "ram", "zram")):
+            continue
+        parts = [c for c in (d.get("children") or []) if c.get("type") in ("part", "disk")]
+        flat = []
+
+        def walk(x):
+            for c in x.get("children") or []:
+                flat.append(c)
+                walk(c)
+        walk(d)
+        res.append((d, flat or parts))
+    return res
+
+
+def _mounts(x):
+    m = x.get("mountpoints") or [x.get("mountpoint")]
+    return [p for p in m if p]
+
+
+def _linux_bus(d):
+    n = str(d.get("name", ""))
+    tran = str(d.get("tran") or "").upper()
+    if tran == "USB":
+        return "USB"
+    if n.startswith("mmcblk"):
+        return "SD"
+    if n.startswith("nvme"):
+        return "NVMe"
+    return tran or ("USB" if str(d.get("hotplug")) in ("1", "True", "true") else "SATA")
+
+
+def _linux_system(d, parts):
+    for x in [d] + parts:
+        for p in _mounts(x):
+            if p == "/" or p.startswith("/boot") or p in ("/usr", "/var", "/home"):
+                return True
+    return False
+
+
+def list_devices_linux():
+    out = []
+    for d, parts in _linux_disks():
+        vols = []
+        for p in (parts or ([d] if (d.get("fstype") or _mounts(d)) else [])):
+            if p.get("type") != "part" and p.get("type") != "disk":
+                continue
+            mp = _mounts(p)
+            free = None
+            if mp:
+                try:
+                    import shutil
+                    free = shutil.disk_usage(mp[0]).free
+                except OSError:
+                    pass
+            vols.append({"Letter": mp[0] if mp else p.get("path"), "Label": p.get("label") or "", "FS": p.get("fstype") or "",
+                         "Free": free or 0, "Size": int(p.get("size") or 0)})
+        out.append({"Number": d["name"], "Name": (d.get("model") or "").strip() or d["name"], "Bus": _linux_bus(d),
+                    "Size": int(d.get("size") or 0), "System": _linux_system(d, parts), "Offline": False, "Volumes": vols})
+    return out
+
+
+def list_drives_linux():
+    """(mount point or partition device, description, 2) for removable / USB / SD partitions."""
+    res = []
+    for d, parts in _linux_disks():
+        if _linux_system(d, parts) or _linux_bus(d) in ("NVMe",):
+            continue
+        if _linux_bus(d) not in ("USB", "SD") and str(d.get("rm")) not in ("1", "True", "true"):
+            continue
+        for p in (parts or [d]):
+            mp = _mounts(p)
+            key = mp[0] if mp else p.get("path")
+            res.append((key, "%s  %s  %s  [REMOVABLE]" % (key, p.get("label") or "", fmt_size(int(p.get("size") or 0))), 2))
+    return res
+
+
+def resolve_disk_linux(arg):
+    arg = os.path.realpath(arg.strip()) if arg.strip().startswith("/dev/") else arg.strip()
+    for d, parts in _linux_disks():
+        keys = {d["path"]}
+        for p in parts:
+            keys.add(p["path"])
+            keys.update(_mounts(p))
+        keys.update(_mounts(d))
+        if arg in keys or os.path.realpath(arg) in keys:
+            bus = _linux_bus(d)
+            sysd = _linux_system(d, parts)
+            mounts = [m for x in [d] + parts for m in _mounts(x)]
+            return {"number": d["name"], "path": d["path"], "letters": mounts or [p["path"] for p in parts],
+                    "bus": bus, "size": int(d.get("size") or 0), "model": (d.get("model") or "").strip(),
+                    "system": sysd, "safe": bus.upper() in SAFE_BUS and not sysd}
+    raise RuntimeError("Could not find the disk behind " + arg)
+
+
+def unmount_all(targets, log=print):
+    for t in targets:
+        r = subprocess.run(["umount", t], capture_output=True, text=True)
+        if r.returncode != 0 and "not mounted" not in r.stderr:
+            log("  could not unmount %s: %s" % (t, r.stderr.strip()))
+
+
+def eject_linux(name, letters, log=print):
+    unmount_all(letters, log)
+    subprocess.run(["sync"])
+    for cmd in (["udisksctl", "power-off", "-b", "/dev/" + str(name)], ["eject", "/dev/" + str(name)]):
+        try:
+            if subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0:
+                log("Ejected. It is now safe to unplug the device.")
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    log("Unmounted and synced. It should be safe to unplug the device.")
+    return True
+
+
+def pi_find_boot_linux(name, timeout=40, log=print):
+    """Wait for the new card's first (FAT boot) partition, mount it under /mnt/2pct_boot if needed."""
+    t0 = time.time()
+    dev = "/dev/" + str(name)
+    subprocess.run(["partprobe", dev], capture_output=True)
+    while time.time() - t0 < timeout:
+        for d, parts in _linux_disks():
+            if d["name"] != str(name):
+                continue
+            for p in parts:
+                if str(p.get("fstype") or "").lower() in ("vfat", "fat32", "fat"):
+                    mp = _mounts(p)
+                    if mp:
+                        return mp[0]
+                    tgt = "/mnt/2pct_boot"
+                    os.makedirs(tgt, exist_ok=True)
+                    if subprocess.run(["mount", p["path"], tgt], capture_output=True).returncode == 0:
+                        return tgt
+        time.sleep(2)
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -1725,7 +1918,7 @@ def validrive_run(target, letters, n, log=print, progress=None, stop=None, cell=
     progress = progress or (lambda f, s: None)
     cell = cell or (lambda i, st: None)
     f, size = opener() if opener else _vali_open(target)
-    locked = LockedDisk(list(letters)) if (IS_WIN and letters and not opener) else None
+    locked = LockedDisk(list(letters)) if (letters and not opener) else None
     if locked:
         locked.__enter__()
     pos = vali_positions(size, n)
@@ -1911,7 +2104,7 @@ def validrive_restore(backup=VALI_BACKUP, target=None, letters=(), log=print, op
     if size != meta["size"]:
         f.close()
         raise RuntimeError("This is not the same drive the backup was made from (size differs). Nothing written.")
-    locked = LockedDisk(list(letters)) if (IS_WIN and letters and not opener) else None
+    locked = LockedDisk(list(letters)) if (letters and not opener) else None
     if locked:
         locked.__enter__()
     bad = 0
@@ -2453,7 +2646,9 @@ def pi_write_boot_files(boot_dir, o, fmt=None, log=print):
 
 
 def pi_find_boot(disk_number, timeout=40, log=print):
-    """Windows: wait for the freshly written card's FAT boot partition to get a drive letter."""
+    """Wait for the freshly written card's FAT boot partition to appear (drive letter on Windows, mount on Linux)."""
+    if not IS_WIN:
+        return pi_find_boot_linux(disk_number, timeout, log)
     t0 = time.time()
     tried_assign = False
     while time.time() - t0 < timeout:
@@ -2942,7 +3137,7 @@ def run_gui():
         info = None
         if kind in ("write", "verify"):
             try:
-                info = resolve_disk(dev[:1])
+                info = resolve_disk(drive_key(dev))
             except Exception as e:
                 messagebox.showerror("Disk Imager", str(e))
                 return
@@ -2958,8 +3153,8 @@ def run_gui():
                 "Confirm WRITE",
                 f"ALL DATA on disk {info['number']} will be destroyed:\n"
                 f"  {info['model']}  {fmt_size(info['size'])}  volumes {', '.join(info['letters'])}\n\n"
-                f"Type the drive letter ({dev[0]}) to confirm:")
-            if not ans or ans.strip().upper().rstrip(":") != dev[0].upper():
+                f"Type {confirm_kind()} ({confirm_word(dev, info)}) to confirm:")
+            if not ans or ans.strip().upper().rstrip(":") != confirm_word(dev, info).upper():
                 return
         itxt.delete("1.0", "end")
         istop.clear()
@@ -3269,7 +3464,7 @@ def run_gui():
     def load_disk(_e=None):
         v = pdisk.get()
         if v.startswith("Disk "):
-            pstate["disk"] = int(v.split()[1])
+            pstate["disk"] = int(v.split()[1]) if IS_WIN else v.split()[1]
         n = pstate["disk"]
         if n is None:
             return
@@ -3519,7 +3714,7 @@ def run_gui():
         if not confirm_typed("Disk %d will be completely overwritten with zeros. This is slow and cannot be undone." % n, n):
             return
         letters = disk_letters(n)
-        run_op("Wipe disk %d" % n, lambda lg, pg: wipe_disk("\\\\.\\PhysicalDrive%d" % n, letters, lg, pg, pstop) or "disk wiped")
+        run_op("Wipe disk %d" % n, lambda lg, pg: wipe_disk(disk_path(n), letters, lg, pg, pstop) or "disk wiped")
 
     def cmd_eject():
         eject_selected(pstate["disk"])
@@ -3936,7 +4131,7 @@ def run_gui():
                 pi_open_page()
             return
         try:
-            info = resolve_disk(dev[:1])
+            info = resolve_disk(drive_key(dev))
         except Exception as e:
             messagebox.showerror("Pi", str(e))
             return
@@ -3951,8 +4146,8 @@ def run_gui():
             "Confirm WRITE",
             f"ALL DATA on disk {info['number']} will be destroyed:\n"
             f"  {info['model']}  {fmt_size(info['size'])}  volumes {', '.join(info['letters'])}\n"
-            f"Image: {node.get('name')}\n\nType the drive letter ({dev[0]}) to confirm:")
-        if not ans or ans.strip().upper().rstrip(":") != dev[0].upper():
+            f"Image: {node.get('name')}\n\nType {"the drive letter" if IS_WIN else "the disk name"} ({confirm_word(dev, info)}) to confirm:")
+        if not ans or ans.strip().upper().rstrip(":") != confirm_word(dev, info).upper():
             return
         pi_save()
         pitxt.delete("1.0", "end")
@@ -4100,8 +4295,8 @@ def run_gui():
         v = vdisk.get()
         if not v.startswith("Disk "):
             return None
-        n = int(v.split()[1])
-        d = next((x for x in devcache["list"] if x.get("Number") == n), None)
+        n = v.split()[1]
+        d = next((x for x in devcache["list"] if str(x.get("Number")) == n), None)
         if not d or str(d.get("Bus", "")).upper() not in SAFE_BUS or d.get("System"):
             return None
         return d
@@ -4136,9 +4331,6 @@ def run_gui():
         if not d:
             messagebox.showinfo(APP_NAME, "Pick a removable / USB / SD drive first.")
             return
-        if not IS_WIN:
-            messagebox.showinfo(APP_NAME, "Validation needs Windows.")
-            return
         if os.path.isfile(VALI_BACKUP):
             messagebox.showwarning(APP_NAME, "An earlier validation did not finish. Press 'Restore from backup' first.")
             return
@@ -4148,7 +4340,7 @@ def run_gui():
                                       "Do not unplug the drive." % (d.get("Number"), d.get("Name") or "", ", ".join(letters) or "(none)")):
             return
         n = dict(VALI_PRESETS)[vsamp.get()]
-        path = "\\\\.\\PhysicalDrive%d" % d.get("Number")
+        path = disk_path(d.get("Number"))
         vstop.clear()
         vbusy(True)
         vsave.config(state="disabled")
@@ -4179,7 +4371,7 @@ def run_gui():
             messagebox.showinfo(APP_NAME, "Pick the drive the backup was made from.")
             return
         letters = [v.get("Letter") for v in (d.get("Volumes") or []) if v.get("Letter")]
-        path = "\\\\.\\PhysicalDrive%d" % d.get("Number")
+        path = disk_path(d.get("Number"))
         vbusy(True)
 
         def work():
@@ -4412,7 +4604,7 @@ def run_gui():
 
     def pick_letter(letter):
         for i, d in enumerate(drives):
-            if d[0][:1].upper() == letter.upper():
+            if (d[0][:1].upper() == letter.upper()) if IS_WIN else (d[0] == letter):
                 for c in (combo, rcombo, icombo, pdcombo):
                     c.current(i)
                 custom["path"] = None
@@ -4528,6 +4720,21 @@ def is_admin():
 
 def relaunch_as_admin():
     """Re-start this script with a UAC prompt. Returns True if the new copy was started."""
+    if not IS_WIN:
+        keep = ["%s=%s" % (k, os.environ[k]) for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "HOME")
+                if k in os.environ]
+        cmd = [sys.executable, os.path.abspath(__file__)] + sys.argv[1:] + ["--no-admin"]
+        tries = [["pkexec", "env"] + keep + cmd]
+        if sys.stdin.isatty():
+            tries.insert(0, ["sudo", "-E"] + cmd)
+        for t in tries:
+            try:
+                rc = subprocess.call(t)
+            except OSError:
+                continue
+            if rc not in (126, 127):
+                return True
+        return False
     try:
         import ctypes
         exe = sys.executable
@@ -4577,7 +4784,7 @@ def main():
     ap.add_argument("--no-admin", action="store_true", help="do not ask for administrator rights")
     a = ap.parse_args()
     needs_admin = (not a.cli or a.image or a.recover or a.write_image or a.verify or a.eject or a.format or a.validate or a.restore_backup) and not a.hash
-    if IS_WIN and needs_admin and not a.no_admin and not is_admin():
+    if needs_admin and not a.no_admin and not is_admin():
         if relaunch_as_admin():
             return                               # elevated copy is running
     if not (a.cli or a.image or a.recover or a.write_image or a.verify or a.hash or a.eject or a.format or a.validate or a.restore_backup):

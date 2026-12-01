@@ -1,4 +1,4 @@
-# 2%SDinfo v1.12
+# 2%SDinfo v1.13
 
 A single-file Windows tool (Python 3.9+, standard library only) that checks micro SD cards and USB drives, and can recover accidentally deleted files.
 
@@ -21,12 +21,12 @@ Icon files (PNG and .ico, for shortcuts) are in the `assets` folder.
 
 ## Quick start
 
-Double-click **`2pctSDinfo_v1.12.py`** (needs Python 3.9+ with Tkinter, from python.org with "Add to PATH" ticked). The console hides itself and Windows asks for administrator rights, which recovery and the imager need.
+Double-click **`2pctSDinfo_v1.13.py`** (needs Python 3.9+ with Tkinter, from python.org with "Add to PATH" ticked). The console hides itself and Windows asks for administrator rights, which recovery and the imager need.
 
 Or from a terminal:
 
 ```
-python 2pctSDinfo_v1.12.py
+python 2pctSDinfo_v1.13.py
 ```
 
 Add `--no-admin` to skip the administrator prompt.
@@ -34,20 +34,21 @@ Add `--no-admin` to skip the administrator prompt.
 Command line:
 
 ```
-python 2pctSDinfo_v1.12.py --cli E:\ --mode quick --report report.txt
-python 2pctSDinfo_v1.12.py --image E:\ D:\Claude\card.img
-python 2pctSDinfo_v1.12.py --recover D:\Claude\card.img --out D:\Claude\Recovered
-python 2pctSDinfo_v1.12.py --format E:\ --fs FAT32 --label MYCARD
-python 2pctSDinfo_v1.12.py --eject E:\
-python 2pctSDinfo_v1.12.py --validate E:\ --samples 2304
+python 2pctSDinfo_v1.13.py --cli E:\ --mode quick --report report.txt
+python 2pctSDinfo_v1.13.py --image E:\ D:\Claude\card.img
+python 2pctSDinfo_v1.13.py --recover D:\Claude\card.img --out D:\Claude\Recovered
+python 2pctSDinfo_v1.13.py --format E:\ --fs FAT32 --label MYCARD
+python 2pctSDinfo_v1.13.py --eject E:\
+python 2pctSDinfo_v1.13.py --validate E:\ --samples 2304
 ```
 
 ## Versions
 
-Versions are written v1.0, v1.1, v1.2, v1.3 ... The current file is `2pctSDinfo_v1.12.py`. To release a new version: change `APP_VERSION`, add an entry at the top of `CHANGELOG` (it appears on the About tab), rename the file to match, and update the docs. Extra About-tab sections can be added to `ABOUT_EXTRA`.
+Versions are written v1.0, v1.1, v1.2, v1.3 ... The current file is `2pctSDinfo_v1.13.py`. To release a new version: change `APP_VERSION`, add an entry at the top of `CHANGELOG` (it appears on the About tab), rename the file to match, and update the docs. Extra About-tab sections can be added to `ABOUT_EXTRA`.
 
 | Version | Highlights |
 |---|---|
+| v1.13 | Linux / Raspberry Pi OS support + install_pi.sh |
 | v1.12 | New Validate tab (ValiDrive-style fake-capacity check with colour map, backup and restore); `--validate` CLI |
 | v1.11 | Partitions tab: Set Disk Online / Offline; offline marker and right-click entries in the devices panel |
 | v1.10 | Pi tab: SSH key box fills from GitHub or this PC's key |
@@ -80,3 +81,10 @@ Run `build_exe.bat` on a Windows PC (needs Python once). It uses PyInstaller to 
 ## Android app (root)
 
 `android/` holds an Android app (needs a rooted phone/tablet): lists removable SD cards / USB drives, Validate (same fake-capacity check as the Windows tab, with backup and restore), read-speed test, and write / verify / read image files. Build with `gradle -p android :app:assembleDebug` or let the GitHub Action "Build Android APK" produce `app-debug.apk`. Unmount the drive in Android's storage settings before testing it. Internal storage and anything holding /data or /system is refused.
+
+
+## Raspberry Pi OS / Linux
+
+Copy `2pctSDinfo_v1.13.py`, `install_pi.sh` and the `assets` folder to the Pi, then run `sudo bash install_pi.sh`. It installs the needed packages (python3-tk, parted, udisks2 ...), puts the program in `/opt/2pctsdinfo`, adds the menu entry *Accessories > 2%SDinfo* and the command `2pctsdinfo`. Remove it with `sudo bash install_pi.sh --uninstall`.
+
+On Linux the program asks for the administrator password (pkexec) because raw disk access needs it. Works: device list, Test & Info, Recover, Disk Imager, Validate, Pi tab, eject, and the CLI (`--validate /dev/sdb`, `--write-image`, ...). Not available yet: the Partitions tab (use GParted). Disks that hold `/` or `/boot` are protected, and a card's partitions are unmounted before raw writes. Tested here against a real Linux block device (loop) for Validate and image write/verify; not yet tested on a Pi 5 with real SD cards.
