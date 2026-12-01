@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.11  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.12  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.11.py
-CLI:   python 2pctSDinfo_v1.11.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.12.py
+CLI:   python 2pctSDinfo_v1.12.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,18 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.11"
+APP_VERSION = "1.12"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.12", "2026-11-30", [
+        "New Validate tab (like Gibson's ValiDrive): saves the data at hundreds or thousands of spots across the whole drive, writes random data, reads it back in shuffled order and puts your data back - shows a colour map, the estimated real capacity and write/read latency",
+        "Catches drives that wrap around (data lands on an earlier spot) or silently drop writes; unusually slow spots are flagged",
+        "Safety: originals are written to a backup file before anything is changed; 'Restore from backup' recovers after an unplug or crash; only removable / USB / SD disks are allowed",
+        "Report can be saved; command line: --validate E:\\ [--samples N], --restore-backup E:\\",
+    ]),
     ("1.11", "2026-11-23", [
         "Partitions tab: 'Set Disk Offline' / 'Set Disk Online' buttons, like Disk Management - an offline disk disappears from Windows (and stays safe from other programs) until you bring it back",
         "Devices panel: offline disks are marked '(offline)'; right-click menu has Set offline / Set online",
@@ -1660,6 +1666,283 @@ def eject_disk(number, letters, log=print):
 
 
 # ----------------------------------------------------------------------------
+# VALIDATE TAB  (ValiDrive-style fake-capacity check on the raw drive)
+# ----------------------------------------------------------------------------
+VALI_BLOCK = 4096
+VALI_BACKUP = os.path.join(os.path.expanduser("~"), ".2pctsdinfo_validate_backup.bin")
+VALI_PRESETS = [("Fast - 576 spots", 576), ("Thorough - 2304 spots", 2304), ("Extreme - 9216 spots", 9216)]
+
+
+def vali_positions(size, n, rnd=None):
+    """n block offsets spread evenly over the whole drive (one random spot per segment, last block included)."""
+    rnd = rnd or random.SystemRandom()
+    blocks = size // VALI_BLOCK
+    if blocks < 4:
+        raise ValueError("That drive is too small to test.")
+    n = max(2, min(n, blocks - 1))
+    # a few spots near the start and the same spots again at every power-of-two distance: drives that wrap around at
+    # 2^k bytes (the usual fake) then collide exactly, which random spots alone would rarely do
+    low = [1 + rnd.randrange(max(1, min(blocks - 2, (16 << 20) // VALI_BLOCK))) for _ in range(3)]
+    extra = {b + ((1 << k) // VALI_BLOCK) for k in range(24, 50) for b in low if b + ((1 << k) // VALI_BLOCK) < blocks}
+    n = max(2, n - len(extra) - len(low))
+    span = (blocks - 2) / float(n)
+    pos = sorted({1 + int((i + rnd.random()) * span) for i in range(n)} | {blocks - 1} | set(low) | extra)
+    return [p * VALI_BLOCK for p in pos]
+
+
+def _vali_open(target):
+    rd = RawReader(target)
+    size = rd.size
+    rd.close()
+    try:
+        f = open(target, "r+b", buffering=0)
+    except PermissionError:
+        raise PermissionError("Access denied. Run as administrator.")
+    return f, size
+
+
+def _vali_read(f, off):
+    f.seek(off)
+    b = f.read(VALI_BLOCK)
+    if b is None or len(b) != VALI_BLOCK:
+        raise OSError("short read")
+    return b
+
+
+def _vali_write(f, off, data):
+    f.seek(off)
+    f.write(data)
+    try:
+        f.flush()
+    except OSError:
+        pass
+
+
+def validrive_run(target, letters, n, log=print, progress=None, stop=None, cell=None,
+                  opener=None, backup=VALI_BACKUP, number=None):
+    """Save -> write random data -> read back (shuffled) -> restore, at n spots. Returns a result dict."""
+    stop = stop or threading.Event()
+    progress = progress or (lambda f, s: None)
+    cell = cell or (lambda i, st: None)
+    f, size = opener() if opener else _vali_open(target)
+    locked = LockedDisk(list(letters)) if (IS_WIN and letters and not opener) else None
+    if locked:
+        locked.__enter__()
+    pos = vali_positions(size, n)
+    n = len(pos)
+    st = ["pend"] * n
+    why = [""] * n
+    wms = [None] * n
+    rms = [None] * n
+    orig, pat = {}, {}
+    pairs = []
+    wrote = []
+    stopped = False
+    restore_bad = 0
+    log("Testing %d spots of %d bytes over %s." % (n, VALI_BLOCK, fmt_size(size)))
+
+    def setst(i, s, w=""):
+        st[i] = s
+        if w:
+            why[i] = w
+        cell(i, s)
+
+    try:
+        # 1. save what is there now
+        for i, o in enumerate(pos):
+            if stop.is_set():
+                raise Stopped()
+            setst(i, "work")
+            try:
+                orig[i] = _vali_read(f, o)
+            except OSError:
+                setst(i, "bad", "cannot be read")
+                continue
+            setst(i, "pend")
+            progress(0.15 * (i + 1) / n, "Saving original data")
+        os.makedirs(os.path.dirname(backup) or ".", exist_ok=True)
+        with open(backup, "wb") as bf:
+            offs = sorted(pos[i] for i in orig)
+            bf.write(b"VALIBK1\n" + json.dumps({"target": target, "number": number, "size": size, "block": VALI_BLOCK,
+                                                "offsets": offs, "time": time.time()}).encode() + b"\n")
+            for i in sorted(orig, key=lambda k: pos[k]):
+                bf.write(orig[i])
+            bf.flush()
+            os.fsync(bf.fileno())
+        # 2. write unique random data everywhere
+        for k, i in enumerate(sorted(orig)):
+            if stop.is_set():
+                raise Stopped()
+            pat[i] = os.urandom(VALI_BLOCK)
+            setst(i, "work")
+            t0 = time.perf_counter()
+            wrote.append(i)
+            try:
+                _vali_write(f, pos[i], pat[i])
+            except OSError:
+                setst(i, "bad", "cannot be written")
+                continue
+            wms[i] = (time.perf_counter() - t0) * 1000
+            progress(0.15 + 0.3 * (k + 1) / len(orig), "Writing test data")
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except (OSError, AttributeError, ValueError):
+            pass
+        time.sleep(0.3)
+        # 3. read everything back, shuffled, so wrap-around / dropped writes cannot hide
+        order = [i for i in orig if st[i] != "bad"]
+        random.SystemRandom().shuffle(order)
+        by_pat = {pat[i]: i for i in pat}
+        found = {}
+        for k, i in enumerate(order):
+            if stop.is_set():
+                raise Stopped()
+            t0 = time.perf_counter()
+            try:
+                b = _vali_read(f, pos[i])
+            except OSError:
+                setst(i, "bad", "read back failed")
+                continue
+            rms[i] = (time.perf_counter() - t0) * 1000
+            if b == pat[i]:
+                setst(i, "ok")
+            else:
+                found[i] = by_pat.get(b)
+                setst(i, "bad", "wrong data came back")
+            progress(0.45 + 0.4 * (k + 1) / len(order), "Reading back")
+        for i, j in found.items():                       # data of spot j showed up at spot i = the drive wraps around
+            if j is not None and j != i:
+                pairs.append(abs(pos[i] - pos[j]))
+                setst(i, "wrap", "overwritten by the data written to spot %d" % j)
+                if st[j] in ("ok", "slow"):
+                    setst(j, "bad", "its data landed on spot %d: the drive wraps around" % i)
+    except Stopped:
+        stopped = True
+        log("Stopped - restoring the original data...")
+    finally:
+        # 4. always put the original data back
+        try:
+            for k, i in enumerate(wrote):
+                try:
+                    _vali_write(f, pos[i], orig[i])
+                except OSError:
+                    restore_bad += 1
+                progress(0.85 + 0.15 * (k + 1) / max(1, len(wrote)), "Restoring original data")
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except (OSError, AttributeError, ValueError):
+                pass
+            for i in wrote:
+                try:
+                    if _vali_read(f, pos[i]) != orig[i] and st[i] not in ("bad", "wrap"):
+                        restore_bad += 1
+                except OSError:
+                    pass
+            _refresh_partitions(f)
+        finally:
+            try:
+                f.close()
+            except OSError:
+                pass
+            if locked:
+                locked.__exit__()
+        if restore_bad == 0 and os.path.isfile(backup):
+            try:
+                os.remove(backup)
+            except OSError:
+                pass
+        elif restore_bad:
+            log("WARNING: %d spot(s) could not be restored. The saved originals are in %s - use 'Restore from backup'." % (restore_bad, backup))
+    # slow spots
+    lat = [x for x in wms + rms if x is not None]
+    med = sorted(lat)[len(lat) // 2] if lat else 0
+    for i in range(n):
+        if st[i] == "ok" and ((wms[i] or 0) > max(250, 12 * med) or (rms[i] or 0) > max(250, 12 * med)):
+            setst(i, "slow", "unusually slow (%.0f ms)" % max(wms[i] or 0, rms[i] or 0))
+    bad = [i for i in range(n) if st[i] in ("bad", "wrap")]
+    res = {"size": size, "n": n, "pos": pos, "st": st, "why": why, "stopped": stopped, "restore_bad": restore_bad,
+           "ok": st.count("ok") + st.count("slow"), "bad": st.count("bad"), "wrap": st.count("wrap"), "slow": st.count("slow"),
+           "w_avg": (sum(x for x in wms if x is not None) / max(1, len([x for x in wms if x is not None]))),
+           "r_avg": (sum(x for x in rms if x is not None) / max(1, len([x for x in rms if x is not None]))),
+           "w_max": max([x for x in wms if x is not None] or [0]), "r_max": max([x for x in rms if x is not None] or [0])}
+    tested = sum(1 for s in st if s != "pend")
+    if stopped:
+        res["verdict"], res["level"] = "STOPPED - result is incomplete", "warn"
+    elif not bad:
+        res["verdict"], res["level"] = "GENUINE - all %d spots passed" % n, "good"
+        res["real"] = size
+    else:
+        first = min([pos[i] for i in range(n) if st[i] == "bad" and "wraps around" not in why[i]] + pairs + [size])
+        res["real"] = first
+        res["verdict"] = "FAKE OR FAULTY - claims %s, only about %s works" % (fmt_size(size), fmt_size(first))
+        res["level"] = "bad"
+    return res
+
+
+def vali_report(res, name=""):
+    L = ["%s - Validate report (%s)" % (APP_TITLE, time.strftime("%Y-%m-%d %H:%M")), "Drive: " + name,
+         "Reported capacity : " + fmt_size(res["size"]), "Spots tested     : %d x %d bytes" % (res["n"], VALI_BLOCK),
+         "Passed           : %d" % res["ok"], "Failed           : %d" % res["bad"],
+         "Overwritten (wrap-around victims): %d" % res["wrap"], "Slow spots       : %d" % res["slow"],
+         "Write latency    : avg %.1f ms, max %.0f ms" % (res["w_avg"], res["w_max"]),
+         "Read latency     : avg %.1f ms, max %.0f ms" % (res["r_avg"], res["r_max"]),
+         "Original data    : " + ("NOT fully restored (%d spots)" % res["restore_bad"] if res["restore_bad"] else "restored"),
+         "VERDICT: " + res["verdict"]]
+    if res.get("level") == "bad":
+        L.append("Real capacity is about %s (resolution: one spot every %s)." % (fmt_size(res["real"]), fmt_size(res["size"] // res["n"])))
+        L.append("First problem spots:")
+        for i in [k for k, s in enumerate(res["st"]) if s in ("bad", "wrap")][:12]:
+            L.append("  at %s : %s" % (fmt_size(res["pos"][i]), res["why"][i] or res["st"][i]))
+    return "\n".join(L) + "\n"
+
+
+def validrive_restore(backup=VALI_BACKUP, target=None, letters=(), log=print, opener=None):
+    """Put back the data saved by an unfinished Validate run."""
+    with open(backup, "rb") as bf:
+        if bf.readline().strip() != b"VALIBK1":
+            raise RuntimeError("That is not a Validate backup file.")
+        meta = json.loads(bf.readline().decode())
+        blk = int(meta["block"])
+        data = [(o, bf.read(blk)) for o in meta["offsets"]]
+    target = target or meta["target"]
+    f, size = opener() if opener else _vali_open(target)
+    if size != meta["size"]:
+        f.close()
+        raise RuntimeError("This is not the same drive the backup was made from (size differs). Nothing written.")
+    locked = LockedDisk(list(letters)) if (IS_WIN and letters and not opener) else None
+    if locked:
+        locked.__enter__()
+    bad = 0
+    try:
+        for o, b in data:
+            if len(b) != blk:
+                bad += 1
+                continue
+            _vali_write(f, o, b)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except (OSError, AttributeError, ValueError):
+            pass
+        for o, b in data:
+            if _vali_read(f, o) != b:
+                bad += 1
+        _refresh_partitions(f)
+    finally:
+        f.close()
+        if locked:
+            locked.__exit__()
+    if bad == 0:
+        os.remove(backup)
+        log("Restored %d spots from the backup. Backup file deleted." % len(data))
+    else:
+        log("%d spots could not be restored; backup file kept." % bad)
+    return bad == 0
+
+
+# ----------------------------------------------------------------------------
 # PI TAB  (Raspberry Pi Imager equivalent: live OS list, download, write, first-boot setup)
 # ----------------------------------------------------------------------------
 PI_REPO_URL = "https://downloads.raspberrypi.org/os_list_imagingutility_v4.json"
@@ -2286,12 +2569,14 @@ def run_gui():
     itab = ttk.Frame(nb)
     ptab = ttk.Frame(nb)
     pitab = ttk.Frame(nb)
+    vtab = ttk.Frame(nb)
     atab = ttk.Frame(nb)
     nb.add(tab, text="  Test & Info  ")
     nb.add(rtab, text="  Recover deleted files  ")
     nb.add(itab, text="  Disk Imager  ")
     nb.add(ptab, text="  Partitions  ")
     nb.add(pitab, text="  Pi  ")
+    nb.add(vtab, text="  Validate  ")
     nb.add(atab, text="  About  ")
     q = queue.Queue()
     stop_evt = threading.Event()
@@ -3746,6 +4031,215 @@ def run_gui():
     root.after(400, pi_load)
 
 
+    # ---------------- Validate tab (ValiDrive-style) ----------------
+    vstate = {"busy": False, "cells": [], "res": None, "disk": None}
+    vstop = threading.Event()
+    vq = queue.Queue()
+    VCOL = {"pend": "#8a8f98", "work": "#3b82c4", "ok": "#2e9e4f", "bad": "#d33a3a", "wrap": "#e08a1e", "slow": "#d6c21f"}
+    vtab_top = ttk.Frame(vtab, padding=8)
+    vtab_top.pack(fill="x")
+    vwarn = tk.Label(vtab_top, justify="left", anchor="w", wraplength=760,
+                     text="Checks whether a drive really holds what it claims. It saves the data at many spots, writes random "
+                          "data there, reads it back, then puts your original data back. Your files are not touched, but do not "
+                          "unplug the drive while it runs. If a run is cut short, use 'Restore from backup'.")
+    vwarn.pack(fill="x")
+    vrow = ttk.Frame(vtab_top)
+    vrow.pack(fill="x", pady=(8, 0))
+    ttk.Label(vrow, text="Drive:").pack(side="left")
+    vdisk = ttk.Combobox(vrow, state="readonly", width=46)
+    vdisk.pack(side="left", padx=6)
+    ttk.Label(vrow, text="Thoroughness:").pack(side="left", padx=(8, 0))
+    vsamp = ttk.Combobox(vrow, state="readonly", width=22, values=[p[0] for p in VALI_PRESETS])
+    vsamp.current(0)
+    vsamp.pack(side="left", padx=6)
+    vrow2 = ttk.Frame(vtab_top)
+    vrow2.pack(fill="x", pady=(8, 0))
+    vstart = ttk.Button(vrow2, text="Start validation")
+    vstart.pack(side="left")
+    vstopb = ttk.Button(vrow2, text="Stop", state="disabled", command=vstop.set)
+    vstopb.pack(side="left", padx=6)
+    vrest = ttk.Button(vrow2, text="Restore from backup")
+    vrest.pack(side="left", padx=6)
+    vsave = ttk.Button(vrow2, text="Save report...", state="disabled")
+    vsave.pack(side="left", padx=6)
+    vleg = ttk.Label(vtab_top, text="grey = waiting   blue = working   green = good   red = bad   orange = overwritten   yellow = slow")
+    vleg.pack(anchor="w", pady=(6, 0))
+    vcanvas = tk.Canvas(vtab, height=230, highlightthickness=0)
+    vcanvas.pack(fill="x", padx=8, pady=(6, 0))
+    vprog = ttk.Progressbar(vtab, maximum=100)
+    vprog.pack(fill="x", padx=8, pady=(6, 0))
+    vverdict = tk.Label(vtab, text="Pick a removable drive and press Start.", font=("Segoe UI", 12, "bold"), anchor="w")
+    vverdict.pack(fill="x", padx=8, pady=(6, 0))
+    vwarn_labels = [vwarn, vverdict]
+    vtxt = tk.Text(vtab, font=("Consolas", 10), wrap="word", height=8)
+    vtxt.pack(fill="both", expand=True, padx=8, pady=6)
+
+    def vlog(m):
+        vtxt.insert("end", m + "\n")
+        vtxt.see("end")
+
+    def vdraw(_e=None):
+        vcanvas.delete("all")
+        cells = vstate["cells"]
+        n = len(cells)
+        if not n:
+            return
+        W = max(200, vcanvas.winfo_width())
+        H = max(100, vcanvas.winfo_height())
+        cols = max(1, int((W * n / H) ** 0.5 * 1.0))
+        rows = -(-n // cols)
+        cw = W / cols
+        ch = H / rows
+        for i, s in enumerate(cells):
+            x, y = (i % cols) * cw, (i // cols) * ch
+            vcanvas.create_rectangle(x + 1, y + 1, x + cw - 1, y + ch - 1, fill=VCOL.get(s, "#888"), outline="")
+
+    vcanvas.bind("<Configure>", vdraw)
+
+    def vsel_disk():
+        v = vdisk.get()
+        if not v.startswith("Disk "):
+            return None
+        n = int(v.split()[1])
+        d = next((x for x in devcache["list"] if x.get("Number") == n), None)
+        if not d or str(d.get("Bus", "")).upper() not in SAFE_BUS or d.get("System"):
+            return None
+        return d
+
+    def fill_vali_combo():
+        vals = []
+        for d in devcache["list"]:
+            if str(d.get("Bus", "")).upper() in SAFE_BUS and not d.get("System"):
+                vals.append("Disk %s  %s  %s  %.1f GB" % (d.get("Number"), d.get("Name") or "", d.get("Bus", ""), (d.get("Size") or 0) / 1e9))
+        cur = vdisk.get()
+        vdisk["values"] = vals
+        if cur in vals:
+            return
+        if vals and not vstate["busy"]:
+            vdisk.current(0)
+        elif not vstate["busy"]:
+            vdisk.set("")
+
+    def vali_pending_check():
+        if os.path.isfile(VALI_BACKUP):
+            vverdict.config(text="A previous validation was interrupted. Plug the same drive in and press 'Restore from backup'.")
+            vstate["pending"] = True
+
+    def vbusy(b):
+        vstate["busy"] = b
+        vstart.config(state="disabled" if b else "normal")
+        vrest.config(state="disabled" if b else "normal")
+        vstopb.config(state="normal" if b else "disabled")
+
+    def vstart_run():
+        d = vsel_disk()
+        if not d:
+            messagebox.showinfo(APP_NAME, "Pick a removable / USB / SD drive first.")
+            return
+        if not IS_WIN:
+            messagebox.showinfo(APP_NAME, "Validation needs Windows.")
+            return
+        if os.path.isfile(VALI_BACKUP):
+            messagebox.showwarning(APP_NAME, "An earlier validation did not finish. Press 'Restore from backup' first.")
+            return
+        letters = [v.get("Letter") for v in (d.get("Volumes") or []) if v.get("Letter")]
+        if not messagebox.askokcancel(APP_NAME, "Validate Disk %s (%s)?\n\nThe program will temporarily write random data to "
+                                      "spots all over the drive and then restore what was there. Volumes %s are locked while it runs. "
+                                      "Do not unplug the drive." % (d.get("Number"), d.get("Name") or "", ", ".join(letters) or "(none)")):
+            return
+        n = dict(VALI_PRESETS)[vsamp.get()]
+        path = "\\\\.\\PhysicalDrive%d" % d.get("Number")
+        vstop.clear()
+        vbusy(True)
+        vsave.config(state="disabled")
+        vtxt.delete("1.0", "end")
+        vverdict.config(text="Working...", fg=pal_cur["p"].get("fg", "#000"))
+        vstate["cells"] = ["pend"] * n
+        vstate["name"] = "Disk %s %s" % (d.get("Number"), d.get("Name") or "")
+        vdraw()
+
+        def work():
+            try:
+                res = validrive_run(path, letters, n, log=lambda m: vq.put(("log", m)),
+                                    progress=lambda f, s_: vq.put(("prog", (f, s_))), stop=vstop,
+                                    cell=lambda i, s_: vq.put(("cell", (i, s_))), number=d.get("Number"))
+                vq.put(("res", res))
+            except Exception as e:
+                vq.put(("log", "ERROR: %s" % e))
+            vq.put(("done", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def vrestore_run():
+        if not os.path.isfile(VALI_BACKUP):
+            messagebox.showinfo(APP_NAME, "There is no saved backup - nothing to restore.")
+            return
+        d = vsel_disk()
+        if not d:
+            messagebox.showinfo(APP_NAME, "Pick the drive the backup was made from.")
+            return
+        letters = [v.get("Letter") for v in (d.get("Volumes") or []) if v.get("Letter")]
+        path = "\\\\.\\PhysicalDrive%d" % d.get("Number")
+        vbusy(True)
+
+        def work():
+            try:
+                vq.put(("rest", validrive_restore(VALI_BACKUP, path, letters, log=lambda m: vq.put(("log", m)))))
+            except Exception as e:
+                vq.put(("log", "ERROR: %s" % e))
+            vq.put(("done", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def vsave_report():
+        if not vstate["res"]:
+            return
+        fn = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="validate_report.txt")
+        if fn:
+            with open(fn, "w", encoding="utf-8") as fh:
+                fh.write(vali_report(vstate["res"], vstate.get("name", "")))
+
+    def vpoll():
+        try:
+            while True:
+                k, v = vq.get_nowait()
+                if k == "log":
+                    vlog(v)
+                elif k == "prog":
+                    vprog["value"] = v[0] * 100
+                elif k == "cell":
+                    if v[0] < len(vstate["cells"]):
+                        vstate["cells"][v[0]] = v[1]
+                    vstate["dirty"] = True
+                elif k == "res":
+                    vstate["res"] = v
+                    vstate["cells"] = list(v["st"])
+                    vdraw()
+                    pal = pal_cur["p"]
+                    col = {"good": pal.get("ok", "#1b7f3b"), "bad": pal.get("warn", "#b00020")}.get(v["level"], pal.get("fg", "#000"))
+                    vverdict.config(text=v["verdict"], fg=col)
+                    vlog(vali_report(v, vstate.get("name", "")))
+                    vsave.config(state="normal")
+                elif k == "rest":
+                    vverdict.config(text="Original data restored." if v else "Restore incomplete - see the log.")
+                elif k == "done":
+                    vbusy(False)
+                    vprog["value"] = 0
+                    if not os.path.isfile(VALI_BACKUP):
+                        vstate["pending"] = False
+                    dev_wake.set()
+        except queue.Empty:
+            pass
+        if vstate.pop("dirty", False):
+            vdraw()
+        root.after(200, vpoll)
+
+    vstart.config(command=vstart_run)
+    vrest.config(command=vrestore_run)
+    vsave.config(command=vsave_report)
+    vali_pending_check()
+    vpoll()
+
     # ---------------- Devices panel (right) + themes ----------------
     settings = load_settings()
     theme0 = settings.get("theme") or ("Black" if settings.get("dark") else "Light")
@@ -3753,8 +4247,8 @@ def run_gui():
     theme_var = tk.StringVar(value=theme0 if theme0 in THEMES else "Light")
     style = ttk.Style()
     orig_theme = style.theme_use()
-    text_widgets = [txt, rtxt, itxt, atxt, ptxt, pitxt, pkey]
-    warn_labels = [warn, iwarn, piwarn]
+    text_widgets = [txt, rtxt, itxt, atxt, ptxt, pitxt, pkey, vtxt]
+    warn_labels = [warn, iwarn, piwarn, vwarn]
     pal_light = {"bg": style.lookup("TFrame", "background") or "#f0f0f0", "fg": "#000000", "field": "#ffffff",
                  "warn": "#b00020", "ok": "#1b7f3b", "dim": "#666666", "accent": "#3b82c4", "border": "#a0a0a0"}
 
@@ -3803,10 +4297,12 @@ def run_gui():
         for lb in warn_labels:
             lb.configure(bg=pal["bg"], fg=pal["warn"])
         dev_hint.configure(bg=pal["bg"], fg=pal["dim"])
+        vverdict.configure(bg=pal["bg"], fg=pal["fg"])
+        vcanvas.configure(bg=pal["bg"])
         tree.tag_configure("usb", foreground=pal["ok"])
         tree.tag_configure("sys", foreground=pal["warn"])
         tree.tag_configure("fix", foreground=pal["fg"])
-        for c in (combo, rcombo, icombo, pdcombo, picombo, tcombo):               # drop-down list colours
+        for c in (combo, rcombo, icombo, pdcombo, picombo, tcombo, vdisk, vsamp):               # drop-down list colours
             try:
                 c.tk.eval("set pd [ttk::combobox::PopdownWindow %s]; $pd.f.l configure -background %s "
                           "-foreground %s -selectbackground %s" % (c, pal["field"], pal["fg"], pal["accent"]))
@@ -3897,6 +4393,7 @@ def run_gui():
                     devcache["list"] = devs
                     fill_tree(devs)
                     fill_disk_combo()
+                    fill_vali_combo()
                     apply_drives(drv)
                     if sel_item and tree.exists(sel_item[0]):
                         tree.selection_set(sel_item[0])
@@ -4073,18 +4570,41 @@ def main():
     ap.add_argument("--label", default="", help="volume label for --format")
     ap.add_argument("--cluster", type=int, default=0, help="cluster size in bytes for --format (0 = default)")
     ap.add_argument("--full", action="store_true", help="full (not quick) format with --format")
+    ap.add_argument("--validate", metavar="DRIVE", help="ValiDrive-style fake-capacity check of the disk behind DRIVE (writes temporarily, restores)")
+    ap.add_argument("--samples", type=int, default=576, help="number of spots for --validate")
+    ap.add_argument("--restore-backup", metavar="DRIVE", help="restore data saved by an interrupted --validate")
     ap.add_argument("--version", action="version", version=APP_TITLE)
     ap.add_argument("--no-admin", action="store_true", help="do not ask for administrator rights")
     a = ap.parse_args()
-    needs_admin = (not a.cli or a.image or a.recover or a.write_image or a.verify or a.eject or a.format) and not a.hash
+    needs_admin = (not a.cli or a.image or a.recover or a.write_image or a.verify or a.eject or a.format or a.validate or a.restore_backup) and not a.hash
     if IS_WIN and needs_admin and not a.no_admin and not is_admin():
         if relaunch_as_admin():
             return                               # elevated copy is running
-    if not (a.cli or a.image or a.recover or a.write_image or a.verify or a.hash or a.eject or a.format):
+    if not (a.cli or a.image or a.recover or a.write_image or a.verify or a.hash or a.eject or a.format or a.validate or a.restore_backup):
         hide_own_console()
     if a.hash:
         for k, v in hash_file(a.hash).items():
             print(f"{k:7s}: {v}")
+    elif a.validate or a.restore_backup:
+        d = resolve_disk(a.validate or a.restore_backup)
+        if not d["safe"]:
+            sys.exit(f"Refusing: disk {d['number']} is not a removable/USB/SD disk (bus {d['bus']}, system {d['system']}).")
+        if a.restore_backup:
+            sys.exit(0 if validrive_restore(VALI_BACKUP, d["path"], d["letters"]) else 1)
+        print(f"About to test disk {d['number']}: {d['model']} {fmt_size(d['size'])} (data is saved and restored).")
+        if not a.yes and input("Type YES to continue: ").strip() != "YES":
+            sys.exit("Cancelled.")
+        last = [-1]
+        def prog(f, s_):
+            if int(f * 20) != last[0]:
+                last[0] = int(f * 20)
+                print("  %s %.0f%%" % (s_, f * 100))
+        res = validrive_run(d["path"], d["letters"], a.samples, progress=prog, number=d["number"])
+        rep_ = vali_report(res, d["model"])
+        print(rep_)
+        if a.report:
+            open(a.report, "w", encoding="utf-8").write(rep_)
+        sys.exit(0 if res["level"] == "good" else 1)
     elif a.eject:
         d = resolve_disk(a.eject)
         if not d["safe"]:
