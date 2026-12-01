@@ -93,3 +93,8 @@ On Linux the program asks for the administrator password (pkexec) because raw di
 ## 2%SDinfo Lite (single HTML page)
 
 Open `2pctSDinfo_lite.html` in Chrome or Edge - no install. It has a file-based fill test (H2testw style, on a mounted drive), a Raspberry Pi first-boot setup builder (writes `user-data` / `network-config` or `firstrun.sh` straight onto the card's boot drive, or downloads them), a file hash tool and download links. It cannot touch raw disks or write images; use the full program for that.
+
+
+## Downloads
+
+`downloads/2pctSDinfo_all.zip` has everything (program, exe builder, Pi installer, Lite HTML, Android APK, docs). The APK is also at `downloads/2pctSDinfo_android_v1.0.apk`.
