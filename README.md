@@ -88,3 +88,8 @@ Run `build_exe.bat` on a Windows PC (needs Python once). It uses PyInstaller to 
 Copy `2pctSDinfo_v1.13.py`, `install_pi.sh` and the `assets` folder to the Pi, then run `sudo bash install_pi.sh`. It installs the needed packages (python3-tk, parted, udisks2 ...), puts the program in `/opt/2pctsdinfo`, adds the menu entry *Accessories > 2%SDinfo* and the command `2pctsdinfo`. Remove it with `sudo bash install_pi.sh --uninstall`.
 
 On Linux the program asks for the administrator password (pkexec) because raw disk access needs it. Works: device list, Test & Info, Recover, Disk Imager, Validate, Pi tab, eject, and the CLI (`--validate /dev/sdb`, `--write-image`, ...). Not available yet: the Partitions tab (use GParted). Disks that hold `/` or `/boot` are protected, and a card's partitions are unmounted before raw writes. Tested here against a real Linux block device (loop) for Validate and image write/verify; not yet tested on a Pi 5 with real SD cards.
+
+
+## 2%SDinfo Lite (single HTML page)
+
+Open `2pctSDinfo_lite.html` in Chrome or Edge - no install. It has a file-based fill test (H2testw style, on a mounted drive), a Raspberry Pi first-boot setup builder (writes `user-data` / `network-config` or `firstrun.sh` straight onto the card's boot drive, or downloads them), a file hash tool and download links. It cannot touch raw disks or write images; use the full program for that.

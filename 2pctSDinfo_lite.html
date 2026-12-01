@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2%SDinfo Lite</title>
+<style>
+:root{--bg:#f4f5f7;--fg:#1c1f24;--card:#fff;--bd:#c9ced6;--ac:#3b82c4;--ok:#1b7f3b;--bad:#b00020;--dim:#666}
+@media(prefers-color-scheme:dark){:root{--bg:#15171b;--fg:#e6e8ec;--card:#1f2228;--bd:#3a3f48;--ac:#5aa0e0;--ok:#4cc16f;--bad:#ff6b7d;--dim:#9aa1ad}}
+body{margin:0;font:15px system-ui,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:14px 20px;border-bottom:1px solid var(--bd);display:flex;gap:14px;align-items:center}
+h1{font-size:19px;margin:0}header small{color:var(--dim)}
+nav{display:flex;gap:4px;padding:10px 20px 0;flex-wrap:wrap}
+nav button{border:1px solid var(--bd);border-bottom:none;background:var(--card);color:var(--fg);padding:8px 14px;border-radius:8px 8px 0 0;cursor:pointer}
+nav button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
+main{margin:0 20px 30px;background:var(--card);border:1px solid var(--bd);padding:18px;border-radius:0 8px 8px 8px;max-width:900px}
+section{display:none}section.on{display:block}
+label{display:block;margin:10px 0 3px;font-weight:600}input,select,textarea{width:100%;max-width:520px;padding:7px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit;box-sizing:border-box}
+textarea{height:70px;font-family:monospace}
+button.go{margin:12px 8px 0 0;padding:9px 16px;border:0;border-radius:6px;background:var(--ac);color:#fff;font:inherit;cursor:pointer}
+button.go:disabled{opacity:.45;cursor:default}button.alt{background:var(--dim)}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>div{flex:1;min-width:200px}
+pre{background:var(--bg);border:1px solid var(--bd);padding:10px;border-radius:6px;max-height:260px;overflow:auto;white-space:pre-wrap}
+.bar{height:12px;background:var(--bg);border:1px solid var(--bd);border-radius:6px;overflow:hidden;margin-top:12px}.bar i{display:block;height:100%;width:0;background:var(--ac)}
+.v{font-size:18px;font-weight:700;margin-top:10px}.good{color:var(--ok)}.badc{color:var(--bad)}.dim{color:var(--dim)}
+.warn{border-left:4px solid var(--bad);padding:6px 10px;background:var(--bg);margin:10px 0}
+a{color:var(--ac)}
+</style></head><body>
+<header><h1>2%SDinfo Lite</h1><small>runs in Chrome / Edge - nothing is uploaded, everything stays on this computer</small></header>
+<nav id="nav"></nav>
+<main>
+<section id="t0">
+ <p>Checks that a card or USB stick really holds what it claims (like H2testw). It writes test files into a folder on the drive, reads them back and compares every byte. It can only test free space on a <b>mounted</b> drive, and it will not touch your existing files.</p>
+ <div class="warn">Needs Chrome, Edge or another Chromium browser (folder access). The full program (Python / .exe / APK) can test the raw drive without a file system; this page cannot.</div>
+ <div class="row"><div><label>Amount to test (MB) &mdash; use the free space of the drive</label><input id="mb" type="number" value="1024" min="16"></div>
+ <div><label>Test file size (MB)</label><select id="fs"><option>16</option><option selected>64</option><option>256</option></select></div></div>
+ <button class="go" id="bStart">Choose drive folder &amp; start</button>
+ <button class="go alt" id="bVerify">Verify existing test files only</button>
+ <button class="go alt" id="bStop" disabled>Stop</button>
+ <div class="bar"><i id="bar1"></i></div><div class="v" id="v1"></div><pre id="log1"></pre>
+ <p class="dim">Tip: the browser may read back from memory. For the strictest result press "Verify existing test files only" after unplugging and re-inserting the drive (the test files are kept until you delete the folder <code>2pct_test</code>).</p>
+</section>
+<section id="t1">
+ <p>Builds the first-boot setup for a Raspberry Pi (hostname, user, Wi-Fi, SSH). Write the card with Raspberry Pi Imager (or the full program) first, then pick the card's small <b>boot</b> drive here.</p>
+ <div class="row"><div><label>Image type</label><select id="pfmt"><option value="ci">Newer Pi OS (Trixie, cloud-init: user-data)</option><option value="fr">Bookworm / older (firstrun.sh)</option></select></div>
+ <div><label>Hostname</label><input id="phost" placeholder="raspberrypi"></div></div>
+ <div class="row"><div><label>User name</label><input id="puser" placeholder="pi"></div><div><label>Password</label><input id="ppass" type="password"></div></div>
+ <div class="row"><div><label>Wi-Fi name (SSID)</label><input id="pssid"></div><div><label>Wi-Fi password</label><input id="pwpass" type="password"></div><div><label>Wi-Fi country</label><input id="pcc" value="US" maxlength="2"></div></div>
+ <div class="row"><div><label>Time zone</label><input id="ptz" placeholder="America/Denver"></div><div><label>Keyboard layout</label><input id="pkb" placeholder="us"></div></div>
+ <label><input type="checkbox" id="pssh" checked style="width:auto"> Enable SSH</label>
+ <label>SSH public key(s), one per line (optional)</label><textarea id="pkeys"></textarea>
+ <div class="row"><div><input id="pgh" placeholder="GitHub user name"></div><div><button class="go alt" id="bGh" style="margin-top:0">Get keys from GitHub</button></div></div>
+ <button class="go" id="bWrite">Choose boot drive &amp; write</button><button class="go alt" id="bDl">Download files instead</button>
+ <pre id="log2"></pre>
+</section>
+<section id="t2">
+ <p>SHA-256 / SHA-1 / SHA-512 of a file (for checking a downloaded image). Files up to about 2 GB.</p>
+ <input type="file" id="hf"><pre id="log3"></pre>
+</section>
+<section id="t3">
+ <p>Official downloads:</p>
+ <ul><li><a href="https://www.raspberrypi.com/software/" target="_blank">Raspberry Pi Imager &amp; Raspberry Pi OS</a></li>
+ <li><a href="https://www.raspberrypi.com/software/operating-systems/" target="_blank">All Raspberry Pi OS images (Pi 5 / 4 / 3)</a></li>
+ <li><a href="https://github.com/KRAN-K/2PctExternalInfo" target="_blank">2%SDinfo full program (Windows, Pi OS) &amp; Android app</a></li></ul>
+ <p class="dim">2%SDinfo Lite &mdash; the same author's checks in a single page. Version 1.0.</p>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const tabs=["Fill test","Pi first-boot setup","File hash","Links"];
+tabs.forEach((n,i)=>{const b=document.createElement("button");b.textContent=n;b.onclick=()=>show(i);$("nav").append(b)});
+function show(i){[...$("nav").children].forEach((b,k)=>b.classList.toggle("on",k==i));tabs.forEach((_,k)=>$("t"+k).classList.toggle("on",k==i))}
+show(0);
+const MB=1048576, enc=new TextEncoder();
+const fmt=b=>b>=1073741824?(b/1073741824).toFixed(2)+" GB":(b/MB).toFixed(1)+" MB";
+const hex=u=>[...new Uint8Array(u)].map(x=>x.toString(16).padStart(2,"0")).join("");
+const log=(id,m)=>{const e=$(id);e.textContent+=m+"\n";e.scrollTop=e.scrollHeight};
+
+/* ---------- fill test ---------- */
+function rng(seed){let a=(seed*2654435761)>>>0||1,b=0x9E3779B9,c=0x85EBCA6B,d=0xC2B2AE35;
+ return buf=>{for(let i=0;i<buf.length;i+=4){let t=b<<9,r=a*5;r=(r<<7|r>>>25)*9;c^=a;d^=b;b^=c;a^=d;c^=t;d=d<<11|d>>>21;
+  const v=r>>>0;buf[i]=v;buf[i+1]=v>>>8;buf[i+2]=v>>>16;buf[i+3]=v>>>24}}}
+let stop=false;
+function setBusy(b){$("bStart").disabled=$("bVerify").disabled=b;$("bStop").disabled=!b}
+$("bStop").onclick=()=>stop=true;
+async function runTest(verifyOnly){
+ if(!window.showDirectoryPicker){alert("This needs Chrome or Edge.");return}
+ let dir;try{dir=await showDirectoryPicker({mode:"readwrite"})}catch(e){return}
+ stop=false;setBusy(true);$("log1").textContent="";$("v1").textContent="";$("v1").className="v";
+ const fsz=+$("fs").value*MB,total=Math.max(1,Math.floor(+$("mb").value*MB/fsz)),block=new Uint8Array(MB);
+ const t=await dir.getDirectoryHandle("2pct_test",{create:true});
+ let bad=0,done=0,n=0;const t0=performance.now();
+ try{
+ if(!verifyOnly){
+  log("log1","Writing "+total+" file(s) of "+fmt(fsz)+" ...");
+  for(let i=0;i<total&&!stop;i++){
+   const fh=await t.getFileHandle("t"+String(i).padStart(5,"0")+".bin",{create:true});const w=await fh.createWritable();
+   const g=rng(i+1);
+   try{for(let o=0;o<fsz;o+=MB){g(block);await w.write(block);done+=MB;$("bar1").style.width=(done/(total*fsz*(verifyOnly?1:2))*100)+"%"}await w.close()}
+   catch(e){log("log1","WRITE ERROR in file "+i+": "+e.message+" (drive full or faulty)");try{await w.abort()}catch(_){}bad++;break}
+   n++}
+  log("log1","Write speed: "+(n*fsz/MB/((performance.now()-t0)/1000)).toFixed(1)+" MB/s")}
+ const names=[];for await(const [k] of t.entries())if(/^t\d+\.bin$/.test(k))names.push(k);names.sort();
+ log("log1","Verifying "+names.length+" file(s) ...");const t1=performance.now();let vb=0;
+ for(let i=0;i<names.length&&!stop;i++){
+  const f=await (await t.getFileHandle(names[i])).getFile();const idx=parseInt(names[i].slice(1));
+  if(f.size!==fsz&&!verifyOnly){log("log1",names[i]+": wrong size "+f.size);bad++;continue}
+  const g=rng(idx+1),exp=new Uint8Array(MB);
+  for(let o=0;o<f.size;o+=MB){const got=new Uint8Array(await f.slice(o,o+MB).arrayBuffer());g(exp);
+   let m=false;for(let k=0;k<got.length;k++)if(got[k]!==exp[k]){log("log1",names[i]+": data differs at offset "+(o+k)+" - this drive is fake or faulty");m=true;break}
+   if(m){bad++;break}vb+=got.length;$("bar1").style.width=(50+vb/(names.length*fsz)*50)+"%"}}
+ log("log1","Read speed: "+(vb/MB/((performance.now()-t1)/1000)).toFixed(1)+" MB/s");
+ if(stop){$("v1").textContent="Stopped - result is incomplete"}
+ else if(bad){$("v1").textContent="FAKE OR FAULTY - "+bad+" problem(s). Real capacity is smaller than claimed.";$("v1").className="v badc"}
+ else{$("v1").textContent="GENUINE for the "+fmt(names.length*fsz)+" tested - all data came back identical.";$("v1").className="v good"}
+ }catch(e){log("log1","ERROR: "+e.message)}
+ try{if(!verifyOnly&&!bad&&!stop&&confirm("Delete the test files now?\n(Cancel keeps them so you can re-verify after re-inserting the drive.)")){
+   for await(const [k] of t.entries())await t.removeEntry(k);await dir.removeEntry("2pct_test");log("log1","Test files deleted.")}}catch(e){}
+ setBusy(false)}
+$("bStart").onclick=()=>runTest(false);$("bVerify").onclick=()=>runTest(true);
+
+/* ---------- Pi setup ---------- */
+const C64="./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const cat=(...a)=>{let n=0;for(const x of a)n+=x.length;const o=new Uint8Array(n);let p=0;for(const x of a){o.set(x,p);p+=x.length}return o};
+const rep=(a,n)=>{const o=new Uint8Array(a.length*n);for(let i=0;i<n;i++)o.set(a,i*a.length);return o};
+const H=async d=>new Uint8Array(await crypto.subtle.digest("SHA-512",d));
+async function sha512crypt(password,salt,rounds=5000){
+ if(!salt){const r=crypto.getRandomValues(new Uint8Array(16));salt=[...r].map(x=>C64[x&63]).join("")}
+ const pw=enc.encode(password),sb=enc.encode(salt.slice(0,16));
+ const b=await H(cat(pw,sb,pw));let ain=cat(pw,sb,rep(b,Math.floor(pw.length/64)),b.slice(0,pw.length%64));
+ for(let n=pw.length;n>0;n>>=1)ain=cat(ain,n&1?b:pw);
+ const a=await H(ain),dp=await H(rep(pw,pw.length)),p=cat(rep(dp,Math.floor(pw.length/64)),dp.slice(0,pw.length%64));
+ const ds=await H(rep(sb,16+a[0])),s=cat(rep(ds,Math.floor(sb.length/64)),ds.slice(0,sb.length%64));
+ let c=a;
+ for(let i=0;i<rounds;i++){let x=i&1?p:c;if(i%3)x=cat(x,s);if(i%7)x=cat(x,p);x=cat(x,i&1?c:p);c=await H(x)}
+ const order=[[0,21,42],[22,43,1],[44,2,23],[3,24,45],[25,46,4],[47,5,26],[6,27,48],[28,49,7],[50,8,29],[9,30,51],[31,52,10],[53,11,32],[12,33,54],[34,55,13],[56,14,35],[15,36,57],[37,58,16],[59,17,38],[18,39,60],[40,61,19],[62,20,41]];
+ let out="";for(const [x,y,z] of order){let v=c[x]<<16|c[y]<<8|c[z];for(let k=0;k<4;k++){out+=C64[v&63];v>>=6}}
+ let v=c[63];for(let k=0;k<2;k++){out+=C64[v&63];v>>=6}
+ return "$6$"+salt.slice(0,16)+"$"+out}
+async function wifiPsk(ssid,pass){const k=await crypto.subtle.importKey("raw",enc.encode(pass),"PBKDF2",false,["deriveBits"]);
+ return hex(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-1",salt:enc.encode(ssid),iterations:4096},k,256))}
+const q=s=>JSON.stringify(String(s));
+const sq=s=>"'"+String(s).replace(/'/g,"'\"'\"'")+"'";
+async function userData(o){const L=["#cloud-config","# written by 2%SDinfo Lite"];
+ if(o.host)L.push("hostname: "+q(o.host),"manage_etc_hosts: true");
+ if(o.tz)L.push("timezone: "+q(o.tz));
+ if(o.kb)L.push("keyboard:","  model: pc105","  layout: "+q(o.kb));
+ const keys=o.keys.split("\n").map(x=>x.trim()).filter(Boolean);
+ if(o.user&&(o.pass||keys.length)){L.push("users:","  - name: "+q(o.user),"    groups: users,adm,dialout,audio,netdev,video,plugdev,cdrom,games,input,gpio,spi,i2c,render,sudo","    shell: /bin/bash","    lock_passwd: "+(o.pass?"false":"true"));
+  if(o.pass)L.push("    passwd: "+q(await sha512crypt(o.pass)));L.push("    sudo: ALL=(ALL) NOPASSWD:ALL");
+  if(keys.length){L.push("    ssh_authorized_keys:");keys.forEach(k=>L.push("      - "+q(k)))}}
+ if(o.ssh)L.push("enable_ssh: true","ssh_pwauth: true");
+ return L.join("\n")+"\n"}
+async function netConfig(o){if(!o.ssid)return null;
+ const L=["network:","  version: 2","  wifis:","    renderer: NetworkManager","    wlan0:","      dhcp4: true","      optional: true"];
+ if(o.cc)L.push("      regulatory-domain: "+q(o.cc.toUpperCase()));
+ L.push("      access-points:","        "+q(o.ssid)+":");
+ if(o.wpass)L.push("          password: "+q(o.wpass.length>=8&&o.wpass.length<=63?await wifiPsk(o.ssid,o.wpass):o.wpass));
+ return L.join("\n")+"\n"}
+async function firstRun(o){const S=["#!/bin/bash","set +e","IC=/usr/lib/raspberrypi-sys-mods/imager_custom"];
+ const keys=o.keys.split("\n").map(x=>x.trim()).filter(Boolean);
+ if(o.host)S.push("if [ -f $IC ]; then $IC set_hostname "+sq(o.host)+"; else","  echo "+sq(o.host)+" >/etc/hostname","fi");
+ if(o.ssh)S.push(keys.length?"if [ -f $IC ]; then $IC enable_ssh -k "+sq(keys[0])+"; else systemctl enable ssh; fi":"if [ -f $IC ]; then $IC enable_ssh; else systemctl enable ssh; fi");
+ if(o.user&&o.pass){const h=await sha512crypt(o.pass);S.push("if [ -f /usr/lib/userconf-pi/userconf ]; then /usr/lib/userconf-pi/userconf "+sq(o.user)+" "+sq(h)+"; fi")}
+ if(o.ssid)S.push("if [ -f $IC ]; then $IC set_wlan "+sq(o.ssid)+" "+sq(o.wpass?await wifiPsk(o.ssid,o.wpass):"")+" "+sq((o.cc||"US").toUpperCase())+"; fi");
+ if(o.kb)S.push("[ -f $IC ] && $IC set_keymap "+sq(o.kb));
+ if(o.tz)S.push("[ -f $IC ] && $IC set_timezone "+sq(o.tz));
+ S.push("rm -f /boot/firstrun.sh","sed -i 's| systemd.run.*||g' /boot/cmdline.txt","exit 0");return S.join("\n")+"\n"}
+const ADD=" systemd.run=/boot/firstrun.sh systemd.run_success_action=reboot systemd.unit=kernel-command-line.target";
+function opts(){return{host:$("phost").value.trim(),user:$("puser").value.trim(),pass:$("ppass").value,ssid:$("pssid").value,wpass:$("pwpass").value,cc:$("pcc").value.trim(),tz:$("ptz").value.trim(),kb:$("pkb").value.trim(),ssh:$("pssh").checked,keys:$("pkeys").value}}
+async function build(){const o=opts(),f={};
+ if($("pfmt").value==="ci"){f["user-data"]=await userData(o);const n=await netConfig(o);if(n)f["network-config"]=n}
+ else f["firstrun.sh"]=await firstRun(o);return f}
+async function putFile(dir,name,text){const fh=await dir.getFileHandle(name,{create:true});const w=await fh.createWritable();await w.write(new Blob([text.replace(/\r\n/g,"\n")]));await w.close()}
+$("bWrite").onclick=async()=>{$("log2").textContent="";
+ if(!window.showDirectoryPicker){alert("Needs Chrome or Edge - use Download instead.");return}
+ let dir;try{dir=await showDirectoryPicker({mode:"readwrite"})}catch(e){return}
+ try{let cmd=null;try{cmd=await dir.getFileHandle("cmdline.txt")}catch(e){}
+  if(!cmd){log("log2","That folder has no cmdline.txt - pick the card's small boot (FAT32) drive.");return}
+  const f=await build();for(const [n,t] of Object.entries(f)){await putFile(dir,n,t);log("log2","wrote "+n)}
+  if($("pfmt").value==="fr"){let cur=(await (await cmd.getFile()).text()).trim().replace(/\s+systemd\.(run|run_success_action|unit)=\S+/g,"");await putFile(dir,"cmdline.txt",cur+ADD+"\n");log("log2","updated cmdline.txt")}
+  log("log2","Done. Eject the card and put it in the Pi.")}catch(e){log("log2","ERROR: "+e.message)}};
+$("bDl").onclick=async()=>{$("log2").textContent="";const f=await build();
+ for(const [n,t] of Object.entries(f)){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t.replace(/\r\n/g,"\n")]));a.download=n;a.click();log("log2","downloaded "+n)}
+ log("log2",$("pfmt").value==="fr"?"Copy firstrun.sh to the boot drive and add this to the END of the single line in cmdline.txt:\n"+ADD.trim():"Copy these files to the card's boot drive.")};
+$("bGh").onclick=async()=>{const u=$("pgh").value.trim().replace(/^@/,"");if(!u)return;
+ try{const r=await fetch("https://api.github.com/users/"+encodeURIComponent(u)+"/keys");if(!r.ok)throw new Error(r.status==404?"No such GitHub user":"HTTP "+r.status);
+  const k=(await r.json()).map(x=>x.key);if(!k.length)throw new Error("That user has no public keys");$("pkeys").value=k.join("\n");log("log2","Got "+k.length+" key(s) for "+u)}
+ catch(e){log("log2","ERROR: "+e.message)}};
+
+/* ---------- hash ---------- */
+$("hf").onchange=async e=>{const f=e.target.files[0];if(!f)return;$("log3").textContent="Reading "+f.name+" ...\n";
+ try{const b=await f.arrayBuffer();for(const a of["SHA-1","SHA-256","SHA-512"])log("log3",a.padEnd(8)+": "+hex(await crypto.subtle.digest(a,b)))}
+ catch(err){log("log3","ERROR (file too large for the browser?): "+err.message)}};
+</script></body></html>
