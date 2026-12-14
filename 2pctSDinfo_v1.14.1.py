@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.14  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.14.1  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.14.py
-CLI:   python 2pctSDinfo_v1.14.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.14.1.py
+CLI:   python 2pctSDinfo_v1.14.1.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,15 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.14"
+APP_VERSION = "1.14.1"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.14.1", "2026-12-14", [
+        "OS Check: a card with only a plain FAT partition is reported as 'no operating system (data card)' and its top-level files are listed",
+    ]),
     ("1.14", "2026-12-14", [
         "New OS Check tab (and --identify DRIVE_OR_IMAGE): tells which operating system is on a card or image - Raspberry Pi OS (Lite / Desktop / Full, 32 or 64-bit, Bookworm / Trixie, build date, kernel), Ubuntu, Android / LineageOS, DietPi, LibreELEC, OSMC, Batocera ...",
         "Shows whether the card boots a Pi 5, whether first-boot setup (user-data / firstrun.sh) is still waiting, and whether the card has been used before",
@@ -2195,7 +2198,8 @@ def identify_os(src, log=print):
                 fb.append("SSH will be enabled (ssh flag file)")
             if "wpa_supplicant.conf" in names or "network-config" in names:
                 fb.append("Wi-Fi settings")
-            facts.append(("First-boot setup waiting", "; ".join(fb) if fb else "none found (already used, or not set up)"))
+            if fb or models or "config.txt" in names:
+                facts.append(("First-boot setup waiting", "; ".join(fb) if fb else "none found (already used, or not set up)"))
         # has it been booted?
         if rootp:
             e = rootp["obj"]
@@ -2209,9 +2213,21 @@ def identify_os(src, log=print):
         if boot:
             fo = boot["obj"]
             facts.append(("Boot partition", "%s  %s  label \"%s\"" % (fo.kind, fmt_size(boot["size"]), fo.label)))
+        if boot:
+            try:
+                top = boot["obj"].listdir(0)
+                shown = ", ".join(("[%s]" % x["name"]) if x["dir"] else x["name"] for x in top[:30])
+                facts.append(("Files on boot partition", (shown + (" ... (%d items)" % len(top) if len(top) > 30 else "")) if top else "(empty)"))
+            except Exception:
+                pass
         if r["os"] == "Unknown" and parts:
-            r["notes"].append("Could not recognise the operating system. Partitions: " +
-                              ", ".join("%d=%s" % (p["index"], p["fs"]) for p in parts))
+            only_fat = all(p["fs"] in ("fat", "exfat", "ntfs") for p in parts)
+            if only_fat:
+                r["os"] = "None - this looks like a plain data card (no Raspberry Pi boot files and no Linux partition)"
+                r["notes"].append("To use it in a Pi, write an operating system to it (Pi tab or Disk Imager). This only reads the card.")
+            else:
+                r["notes"].append("Could not recognise the operating system. Partitions: " +
+                                  ", ".join("%d=%s" % (p["index"], p["fs"]) for p in parts))
         for p in parts:
             p.pop("obj", None)
         r.pop("boot", None)

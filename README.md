@@ -21,12 +21,12 @@ Icon files (PNG and .ico, for shortcuts) are in the `assets` folder.
 
 ## Quick start
 
-Double-click **`2pctSDinfo_v1.14.py`** (needs Python 3.9+ with Tkinter, from python.org with "Add to PATH" ticked). The console hides itself and Windows asks for administrator rights, which recovery and the imager need.
+Double-click **`2pctSDinfo_v1.14.1.py`** (needs Python 3.9+ with Tkinter, from python.org with "Add to PATH" ticked). The console hides itself and Windows asks for administrator rights, which recovery and the imager need.
 
 Or from a terminal:
 
 ```
-python 2pctSDinfo_v1.14.py
+python 2pctSDinfo_v1.14.1.py
 ```
 
 Add `--no-admin` to skip the administrator prompt.
@@ -34,17 +34,17 @@ Add `--no-admin` to skip the administrator prompt.
 Command line:
 
 ```
-python 2pctSDinfo_v1.14.py --cli E:\ --mode quick --report report.txt
-python 2pctSDinfo_v1.14.py --image E:\ D:\Claude\card.img
-python 2pctSDinfo_v1.14.py --recover D:\Claude\card.img --out D:\Claude\Recovered
-python 2pctSDinfo_v1.14.py --format E:\ --fs FAT32 --label MYCARD
-python 2pctSDinfo_v1.14.py --eject E:\
-python 2pctSDinfo_v1.14.py --validate E:\ --samples 2304
+python 2pctSDinfo_v1.14.1.py --cli E:\ --mode quick --report report.txt
+python 2pctSDinfo_v1.14.1.py --image E:\ D:\Claude\card.img
+python 2pctSDinfo_v1.14.1.py --recover D:\Claude\card.img --out D:\Claude\Recovered
+python 2pctSDinfo_v1.14.1.py --format E:\ --fs FAT32 --label MYCARD
+python 2pctSDinfo_v1.14.1.py --eject E:\
+python 2pctSDinfo_v1.14.1.py --validate E:\ --samples 2304
 ```
 
 ## Versions
 
-Versions are written v1.0, v1.1, v1.2, v1.3 ... The current file is `2pctSDinfo_v1.14.py`. To release a new version: change `APP_VERSION`, add an entry at the top of `CHANGELOG` (it appears on the About tab), rename the file to match, and update the docs. Extra About-tab sections can be added to `ABOUT_EXTRA`.
+Versions are written v1.0, v1.1, v1.2, v1.3 ... The current file is `2pctSDinfo_v1.14.1.py`. To release a new version: change `APP_VERSION`, add an entry at the top of `CHANGELOG` (it appears on the About tab), rename the file to match, and update the docs. Extra About-tab sections can be added to `ABOUT_EXTRA`.
 
 | Version | Highlights |
 |---|---|
@@ -86,7 +86,7 @@ Run `build_exe.bat` on a Windows PC (needs Python once). It uses PyInstaller to 
 
 ## Raspberry Pi OS / Linux
 
-Copy `2pctSDinfo_v1.14.py`, `install_pi.sh` and the `assets` folder to the Pi, then run `sudo bash install_pi.sh`. It installs the needed packages (python3-tk, parted, udisks2 ...), puts the program in `/opt/2pctsdinfo`, adds the menu entry *Accessories > 2%SDinfo* and the command `2pctsdinfo`. Remove it with `sudo bash install_pi.sh --uninstall`.
+Copy `2pctSDinfo_v1.14.1.py`, `install_pi.sh` and the `assets` folder to the Pi, then run `sudo bash install_pi.sh`. It installs the needed packages (python3-tk, parted, udisks2 ...), puts the program in `/opt/2pctsdinfo`, adds the menu entry *Accessories > 2%SDinfo* and the command `2pctsdinfo`. Remove it with `sudo bash install_pi.sh --uninstall`.
 
 On Linux the program asks for the administrator password (pkexec) because raw disk access needs it. Works: device list, Test & Info, Recover, Disk Imager, Validate, Pi tab, eject, and the CLI (`--validate /dev/sdb`, `--write-image`, ...). Not available yet: the Partitions tab (use GParted). Disks that hold `/` or `/boot` are protected, and a card's partitions are unmounted before raw writes. Tested here against a real Linux block device (loop) for Validate and image write/verify; not yet tested on a Pi 5 with real SD cards.
 
@@ -98,4 +98,4 @@ Open `2pctSDinfo_lite.html` in Chrome or Edge - no install. It has a file-based 
 
 ## Downloads
 
-`downloads/2pctSDinfo_all.zip` has everything (program, exe builder, Pi installer, Lite HTML, Android APK, docs). The APK is also at `downloads/2pctSDinfo_android_v1.0.apk`.
+`downloads/2pctSDinfo_all_v1.14.1.zip` has everything (program, exe builder, Pi installer, Lite HTML, Android APK, docs). The APK is also at `downloads/2pctSDinfo_android_v1.0.apk`.
