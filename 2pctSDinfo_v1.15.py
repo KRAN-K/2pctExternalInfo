@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.14.2  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.15  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.14.2.py
-CLI:   python 2pctSDinfo_v1.14.2.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.15.py
+CLI:   python 2pctSDinfo_v1.15.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,16 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.14.2"
+APP_VERSION = "1.15"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.15", "2026-12-14", [
+        "All text can now be highlighted and copied: status lines, warnings, descriptions and the About tab use selectable text, and every text box, table and field has a right-click Copy menu (Ctrl+C works too)",
+        "OS Check recognises Windows (EFI + NTFS layout) and shows the exact version when it is the Windows you are running; partition list shows what each partition is (EFI System, MSR, Recovery ...)",
+    ]),
     ("1.14.2", "2026-12-14", [
         "OS Check: recognises Android ROM / OTA package files (system.new.dat.br, BOOT.IMG ...) on a data card",
     ]),
@@ -1719,6 +1723,21 @@ def _u64(b, o):
     return int.from_bytes(b[o:o + 8], "little")
 
 
+GPT_TYPES = {
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI System Partition",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae": "Microsoft reserved (MSR)",
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7": "Basic data (Windows / FAT / NTFS)",
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows Recovery",
+    "0fc63daf-8483-4772-8e79-3d69d8477de4": "Linux filesystem",
+    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f": "Linux swap",
+    "21686148-6449-6e6f-744e-656564454649": "BIOS boot",
+    "af9b60a0-1431-4f62-bc68-3311714a69ad": "Windows Storage Spaces",
+}
+MBR_TYPES = {0x01: "FAT12", 0x04: "FAT16", 0x06: "FAT16", 0x07: "NTFS / exFAT", 0x0B: "FAT32", 0x0C: "FAT32 (LBA)",
+             0x0E: "FAT16 (LBA)", 0x17: "Hidden NTFS", 0x27: "Windows Recovery", 0x82: "Linux swap", 0x83: "Linux",
+             0xEE: "GPT protective", 0xEF: "EFI System", 0xA5: "FreeBSD", 0xAF: "macOS HFS+"}
+
+
 def read_partitions(rd):
     """-> (scheme, [ {index, type, start, size, name} ])  (512-byte sectors)."""
     mbr = rd.read_at(0, 512)
@@ -1741,10 +1760,12 @@ def read_partitions(rd):
                 if len(e) < 128 or not any(e[:16]):
                     continue
                 first, last = _u64(e, 32), _u64(e, 40)
-                parts.append({"index": i + 1, "type": e[:16].hex(), "start": first * 512, "size": (last - first + 1) * 512,
+                import uuid as _uuid
+                tn = GPT_TYPES.get(str(_uuid.UUID(bytes_le=bytes(e[:16]))), "")
+                parts.append({"index": i + 1, "type": e[:16].hex(), "typename": tn, "start": first * 512, "size": (last - first + 1) * 512,
                               "name": e[56:128].decode("utf-16le", "ignore").split("\0")[0]})
             return "GPT", parts
-    return "MBR", [{"index": i, "type": t, "start": lba * 512, "size": n * 512, "name": ""} for i, t, lba, n in ents
+    return "MBR", [{"index": i, "type": t, "typename": MBR_TYPES.get(t, "type 0x%02X" % t), "start": lba * 512, "size": n * 512, "name": ""} for i, t, lba, n in ents
                    if t not in (0x05, 0x0F, 0x85)]
 
 
@@ -1786,7 +1807,7 @@ class FatFS:
         self.root_start = rsv + nfat * fatsz
         self.data_start = self.root_start + self.root_sectors
         clusters = (total - self.data_start) // self.spc
-        self.kind = "FAT12" if clusters < 4085 else ("FAT16" if clusters < 65525 else "FAT32")
+        self.kind = ("FAT32" if not _u16(bs, 22) else "FAT12" if clusters < 4085 else "FAT16")
         self.root_cluster = _u32(bs, 44) if self.kind == "FAT32" else 0
         self.label = (bs[71:82] if self.kind == "FAT32" else bs[43:54]).decode("latin-1").strip()
         self.fat = rd.read_at(off + rsv * self.bps, min(fatsz * self.bps, 32 * MB))
@@ -2025,6 +2046,40 @@ def _txt(b):
     return b.decode("utf-8", "replace") if b else ""
 
 
+def windows_live_version():
+    """Exact version of the Windows that is running right now (registry). None if not Windows."""
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+
+        def g(n):
+            try:
+                return str(winreg.QueryValueEx(k, n)[0])
+            except OSError:
+                return ""
+        build = g("CurrentBuild") or g("CurrentBuildNumber")
+        name = g("ProductName")
+        if build.isdigit() and int(build) >= 22000:
+            name = name.replace("Windows 10", "Windows 11")
+        ver = g("DisplayVersion") or g("ReleaseId")
+        ubr = g("UBR")
+        import platform
+        bits = "64-bit" if platform.machine().endswith("64") else "32-bit"
+        arm = " ARM" if "ARM" in platform.machine().upper() else ""
+        return "%s%s (build %s%s) %s%s" % (name, (" " + ver) if ver else "", build, ("." + ubr) if ubr else "", bits, arm)
+    except Exception:
+        return None
+
+
+def _live_system_disk():
+    try:
+        return resolve_disk(os.environ.get("SystemDrive", "C:")[:1])["number"]
+    except Exception:
+        return None
+
+
 def identify_os(src, log=print):
     """Look inside a card / disk / image and work out which operating system is on it. Read-only."""
     rd = RawReader(src)
@@ -2216,6 +2271,32 @@ def identify_os(src, log=print):
         if boot:
             fo = boot["obj"]
             facts.append(("Boot partition", "%s  %s  label \"%s\"" % (fo.kind, fmt_size(boot["size"]), fo.label)))
+        # ---- Windows (and other EFI systems) from the EFI System Partition and the NTFS partition
+        if r["os"] == "Unknown" and boot:
+            try:
+                efi = boot["obj"].find("EFI")
+                efidirs = [x["name"].lower() for x in boot["obj"].listdir(efi["cluster"])] if efi and efi["dir"] else []
+            except Exception:
+                efidirs = []
+            ntfs = [p for p in parts if p["fs"] == "ntfs"]
+            if "microsoft" in efidirs and ntfs:
+                r["os"] = "Windows (UEFI / GPT install)"
+                facts.append(("Boot manager", "Windows Boot Manager found in EFI\\Microsoft"))
+                m = re.search(r"PhysicalDrive(\d+)", src) if IS_WIN else None
+                if m and str(_live_system_disk()) == m.group(1):
+                    v = windows_live_version()
+                    if v:
+                        r["os"] = v
+                        facts.append(("Note", "this is the Windows you are running right now"))
+                else:
+                    r["notes"].append("This is Windows, but the exact edition and version are stored inside the NTFS partition, which this version cannot read. "
+                                      "Run the program from the Windows on this disk and it will show the full version.")
+            elif efidirs:
+                others = [x for x in efidirs if x not in ("boot",)]
+                if others:
+                    r["os"] = "EFI boot entries: " + ", ".join(others)
+        elif r["os"] == "Unknown" and parts and any(p["fs"] == "ntfs" for p in parts) and not boot:
+            r["os"] = "Probably Windows (NTFS partition, no Linux partition) - exact version unreadable"
         if boot:
             try:
                 top = boot["obj"].listdir(0)
@@ -2224,7 +2305,7 @@ def identify_os(src, log=print):
             except Exception:
                 pass
         if r["os"] == "Unknown" and parts:
-            only_fat = all(p["fs"] in ("fat", "exfat", "ntfs") for p in parts)
+            only_fat = all(p["fs"] in ("fat", "exfat", "ntfs") for p in parts) and not any(p["fs"] == "ntfs" for p in parts)
             rom = [n for n in names if n.startswith(("system.new.dat", "vendor.new.dat", "payload.bin", "system.img", "super.img")) or n == "boot.img"]
             if rom and only_fat:
                 r["os"] = "None installed - the card holds Android ROM / update files (a flashable package), not a bootable system"
@@ -2257,8 +2338,9 @@ def os_report(r, name=""):
         L.append("%-17s: %s" % ("Works on Pi 5?", "YES" if r["pi5"] else "NO - this card will not boot a Raspberry Pi 5"))
     L += ["", "Size %s, partition table: %s" % (fmt_size(r["size"]), r.get("scheme", "?"))]
     for p in r["parts"]:
-        L.append("  %d: %-9s %-10s %s%s" % (p["index"], p.get("fs", "?"), fmt_size(p["size"]), "at " + fmt_size(p["start"]),
-                                           "  \"%s\"" % p["label"] if p.get("label") else ""))
+        L.append("  %d: %-9s %-10s %s%s%s" % (p["index"], p.get("fs", "?"), fmt_size(p["size"]), "at " + fmt_size(p["start"]),
+                                             "  \"%s\"" % p["label"] if p.get("label") else "",
+                                             "  [%s]" % p["typename"] if p.get("typename") else ""))
     for n in r["notes"]:
         L.append("Note: " + n)
     return "\n".join(L) + "\n"
@@ -3324,6 +3406,187 @@ def run_gui():
         icon_img = None
     root.geometry("1300x780")
     root.minsize(980, 600)
+    style = ttk.Style()
+
+    # ---------------- selectable text: labels you can highlight + copy, right-click Copy everywhere ----------------
+    import tkinter.font as tkfont
+    sel_labels = []
+
+    class SelLabel(tk.Text):
+        """A Label look-alike (read-only Text) so its text can be highlighted with the mouse and copied."""
+
+        def __init__(self, master, text="", font=None, wraplength=0, justify="left", anchor="w", fg=None, bg=None,
+                     foreground=None, background=None, **kw):
+            fg = fg or foreground
+            bg = bg or background
+            if bg is None:
+                try:
+                    bg = style.lookup("TLabel", "background") or master.cget("bg")
+                except Exception:
+                    bg = None
+            if fg is None:
+                try:
+                    fg = style.lookup("TLabel", "foreground") or "black"
+                except Exception:
+                    fg = "black"
+            super().__init__(master, height=1, width=10, borderwidth=0, highlightthickness=0, relief="flat", padx=0, pady=0,
+                             wrap="none", cursor="xterm", takefocus=0, undo=False, exportselection=False,
+                             bg=bg, fg=fg, font=font or "TkDefaultFont", insertwidth=0, selectbackground="#3b82c4", selectforeground="#ffffff")
+            self._wrap = int(wraplength or 0)
+            self._text = ""
+            self._font = tkfont.Font(font=self.cget("font"))
+            self._just = {"left": "left", "center": "center", "right": "right"}.get(str(justify), "left")
+            self.tag_configure("j", justify=self._just)
+            sel_labels.append(self)
+            self.bind("<Button-1>", lambda e: self.focus_set(), add="+")
+            self.bind("<Control-c>", lambda e: (self.event_generate("<<Copy>>"), "break")[1])
+            self.bind("<Control-a>", lambda e: (self.tag_add("sel", "1.0", "end-1c"), "break")[1])
+            self.bind("<Button-3>", self._menu)
+            self.set_text(text)
+
+        def _menu(self, e):
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label="Copy", command=lambda: self._copy())
+            m.add_command(label="Select all", command=lambda: self.tag_add("sel", "1.0", "end-1c"))
+            m.tk_popup(e.x_root, e.y_root)
+
+        def _copy(self):
+            try:
+                t = self.get("sel.first", "sel.last")
+            except tk.TclError:
+                t = self._text
+            self.clipboard_clear()
+            self.clipboard_append(t)
+
+        def _fit(self):
+            f = self._font
+            cw = max(1, f.measure("0"))
+            if self._wrap:
+                lines = 0
+                for para in self._text.split("\n"):
+                    cur = ""
+                    n = 1
+                    for w in para.split(" "):
+                        t = (cur + " " + w) if cur else w
+                        if cur and f.measure(t) > self._wrap:
+                            n += 1
+                            cur = w
+                        else:
+                            cur = t
+                    lines += n
+                self.configure(wrap="word", width=max(1, self._wrap // cw + 1), height=max(1, lines))
+            else:
+                parts = self._text.split("\n") or [""]
+                px = max(f.measure(x) for x in parts)
+                self.configure(wrap="none", width=max(1, px // cw + 1), height=max(1, len(parts)))
+
+        def set_text(self, t):
+            self._text = str(t)
+            self.configure(state="normal")
+            self.delete("1.0", "end")
+            self.insert("1.0", self._text, "j")
+            self._fit()
+            self.configure(state="disabled")
+
+        def configure(self, cnf=None, **kw):
+            kw = dict(kw)
+            if cnf:
+                kw.update(cnf)
+            if "text" in kw:
+                t = kw.pop("text")
+                self.set_text(t)
+            for a, b in (("foreground", "fg"), ("background", "bg")):
+                if a in kw:
+                    kw[b] = kw.pop(a)
+            if "wraplength" in kw:
+                self._wrap = int(kw.pop("wraplength") or 0)
+                self._fit()
+            for bad in ("anchor", "justify", "padding", "image", "textvariable", "style"):
+                kw.pop(bad, None)
+            if "font" in kw:
+                super().configure(font=kw["font"])
+                kw.pop("font")
+                self._font = tkfont.Font(font=self.cget("font"))
+                self._fit()
+            if kw:
+                super().configure(**kw)
+
+        config = configure
+
+        def cget(self, key):
+            if key == "text":
+                return self._text
+            if key in ("foreground", "background"):
+                key = {"foreground": "fg", "background": "bg"}[key]
+            return super().cget(key)
+
+        def __setitem__(self, key, value):
+            self.configure(**{key: value})
+
+        def __getitem__(self, key):
+            return self.cget(key)
+
+    def _clip_menu(widget, e, items):
+        m = tk.Menu(widget, tearoff=0)
+        for lbl, fn in items:
+            m.add_command(label=lbl, command=fn)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _bind_copy_menus():
+        def text_menu(e):
+            w = e.widget
+            w.focus_set()
+            _clip_menu(w, e, [("Copy", lambda: w.event_generate("<<Copy>>")),
+                              ("Select all", lambda: (w.tag_add("sel", "1.0", "end-1c")))])
+
+        def entry_menu(e):
+            w = e.widget
+            w.focus_set()
+            _clip_menu(w, e, [("Cut", lambda: w.event_generate("<<Cut>>")), ("Copy", lambda: w.event_generate("<<Copy>>")),
+                              ("Paste", lambda: w.event_generate("<<Paste>>")),
+                              ("Select all", lambda: (w.select_range(0, "end"), w.icursor("end")))])
+
+        def tree_text(w, only_sel=True):
+            rows = w.selection() if only_sel else w.get_children("")
+            out = []
+            for iid in rows:
+                out.append("\t".join([str(w.item(iid, "text"))] + [str(v) for v in w.item(iid, "values")]).strip())
+            return "\n".join(out)
+
+        def tree_copy(w):
+            w.clipboard_clear()
+            w.clipboard_append(tree_text(w) or tree_text(w, False))
+
+        def tree_menu(e):
+            w = e.widget
+            iid = w.identify_row(e.y)
+            if iid:
+                w.selection_set(iid)
+            _clip_menu(w, e, [("Copy row", lambda: tree_copy(w)),
+                              ("Copy all rows", lambda: (w.clipboard_clear(), w.clipboard_append(tree_text(w, False))))])
+
+        root.bind_class("Text", "<Button-3>", text_menu, add="+")
+        root.bind_class("Entry", "<Button-3>", entry_menu, add="+")
+        root.bind_class("TEntry", "<Button-3>", entry_menu, add="+")
+        root.bind_class("TCombobox", "<Button-3>", entry_menu, add="+")
+        root.bind_class("Treeview", "<Button-3>", tree_menu, add="+")
+        root.bind_class("Treeview", "<Control-c>", lambda e: tree_copy(e.widget), add="+")
+        root.bind_class("Text", "<Control-a>", lambda e: (e.widget.tag_add("sel", "1.0", "end-1c"), "break")[1], add="+")
+
+        def label_menu(e):
+            w = e.widget
+            try:
+                t = str(w.cget("text"))
+            except Exception:
+                return
+            if t.strip():
+                _clip_menu(w, e, [("Copy", lambda: (w.clipboard_clear(), w.clipboard_append(t)))])
+        root.bind_class("TLabel", "<Button-3>", label_menu, add="+")
+        root.bind_class("Label", "<Button-3>", label_menu, add="+")
+        root.bind_class("TButton", "<Control-c>", lambda e: None, add="+")
+
+    _bind_copy_menus()
+
     main = ttk.PanedWindow(root, orient="horizontal")
     main.pack(fill="both", expand=True)
     left = ttk.Frame(main)
@@ -3383,7 +3646,7 @@ def run_gui():
     btns.pack(fill="x")
     pb = ttk.Progressbar(tab, maximum=100)
     pb.pack(fill="x", padx=8)
-    status = ttk.Label(tab, text="Idle")
+    status = SelLabel(tab, text="Idle")
     status.pack(anchor="w", padx=8)
     txt = tk.Text(tab, font=("Consolas", 10), wrap="none")
     txt.pack(fill="both", expand=True, padx=8, pady=8)
@@ -3500,7 +3763,7 @@ def run_gui():
 
 
     # ---------------- Recovery tab ----------------
-    warn = tk.Label(rtab, justify="left", fg="#b00020", wraplength=760, anchor="w",
+    warn = SelLabel(rtab, justify="left", fg="#b00020", wraplength=760, anchor="w",
                     text="STOP USING THE CARD NOW. Every new file written to it can permanently overwrite "
                          "the deleted ones. Do NOT format it and do NOT run the Test tab. Recovery only reads "
                          "the card; save results on a DIFFERENT drive. Needs 'Run as administrator'.")
@@ -3543,7 +3806,7 @@ def run_gui():
     rb.pack(fill="x")
     rpb = ttk.Progressbar(rtab, maximum=100)
     rpb.pack(fill="x", padx=8)
-    rstatus = ttk.Label(rtab, text="Idle")
+    rstatus = SelLabel(rtab, text="Idle")
     rstatus.pack(anchor="w", padx=8)
     rtxt = tk.Text(rtab, font=("Consolas", 10), wrap="none")
     rtxt.pack(fill="both", expand=True, padx=8, pady=8)
@@ -3629,7 +3892,7 @@ def run_gui():
 
 
     # ---------------- Disk Imager tab ----------------
-    iwarn = tk.Label(itab, justify="left", fg="#b00020", wraplength=760, anchor="w",
+    iwarn = SelLabel(itab, justify="left", fg="#b00020", wraplength=760, anchor="w",
                      text="WRITE ERASES THE WHOLE CARD. Only removable / USB / SD disks are allowed; your system "
                           "drive is blocked. Needs 'Yes' on the administrator prompt. Close Explorer windows on the card first.")
     iwarn.pack(fill="x", padx=8, pady=6)
@@ -3670,7 +3933,7 @@ def run_gui():
     ib.pack(fill="x")
     ipb = ttk.Progressbar(itab, maximum=100)
     ipb.pack(fill="x", padx=8)
-    istatus = ttk.Label(itab, text="Idle")
+    istatus = SelLabel(itab, text="Idle")
     istatus.pack(anchor="w", padx=8)
     itxt = tk.Text(itab, font=("Consolas", 10), wrap="none")
     itxt.pack(fill="both", expand=True, padx=8, pady=8)
@@ -3816,7 +4079,7 @@ def run_gui():
     af.pack(fill="x")
     for r_, (k_, v_) in enumerate(sysinfo()):
         ttk.Label(af, text=k_ + ":", font=("Segoe UI", 9, "bold")).grid(row=r_, column=0, sticky="nw", padx=(0, 10), pady=1)
-        ttk.Label(af, text=v_, wraplength=620, justify="left").grid(row=r_, column=1, sticky="w", pady=1)
+        SelLabel(af, text=v_, wraplength=620, justify="left").grid(row=r_, column=1, sticky="w", pady=1)
 
     def copy_diag():
         lines = [f"{APP_TITLE}"] + [f"{k}: {v}" for k, v in sysinfo()]
@@ -3832,7 +4095,7 @@ def run_gui():
     abtn.pack(fill="x")
     ttk.Button(abtn, text="Copy diagnostics", command=copy_diag).pack(side="left")
     ttk.Button(abtn, text="Open project page", command=open_repo).pack(side="left", padx=6)
-    astatus = ttk.Label(abtn, text="")
+    astatus = SelLabel(abtn, text="")
     astatus.pack(side="left", padx=8)
 
     abox = ttk.Frame(atab)
@@ -3871,7 +4134,7 @@ def run_gui():
     ttk.Label(ptop, text="Disk:").pack(side="left")
     pdisk = ttk.Combobox(ptop, state="readonly", width=50)
     pdisk.pack(side="left", padx=6)
-    pinfo = ttk.Label(ptop, text="")
+    pinfo = SelLabel(ptop, text="")
     pinfo.pack(side="left", padx=8)
     pbody = ttk.Frame(ptab)
     pbody.pack(fill="both", expand=True)
@@ -3889,7 +4152,7 @@ def run_gui():
     ptree.pack(fill="x", pady=(8, 0))
     pprog = ttk.Progressbar(pmain, maximum=100)
     pprog.pack(fill="x", pady=(8, 0))
-    pstatus = ttk.Label(pmain, text="Select a disk. Operations apply only to removable / USB / SD disks.")
+    pstatus = SelLabel(pmain, text="Select a disk. Operations apply only to removable / USB / SD disks.")
     pstatus.pack(anchor="w")
     ptxt = tk.Text(pmain, font=("Consolas", 10), wrap="word", height=8)
     ptxt.pack(fill="both", expand=True, pady=(4, 0))
@@ -4069,7 +4332,7 @@ def run_gui():
         for r_, f in enumerate(fields):
             kind = f[0]
             if kind == "note":
-                ttk.Label(frm, text=f[1], wraplength=380, justify="left").grid(row=r_, column=0, columnspan=2, sticky="w", pady=(0, 6))
+                SelLabel(frm, text=f[1], wraplength=380, justify="left").grid(row=r_, column=0, columnspan=2, sticky="w", pady=(0, 6))
                 continue
             key, label = f[1], f[2]
             if kind == "check":
@@ -4375,7 +4638,7 @@ def run_gui():
     pistate = {"data": None, "running": False, "nodes": {}, "custom": None, "tags": [], "devs": []}
     piq = queue.Queue()
     pistop = threading.Event()
-    piwarn = tk.Label(pitab, justify="left", anchor="w", wraplength=820,
+    piwarn = SelLabel(pitab, justify="left", anchor="w", wraplength=820,
                       text="WRITING ERASES THE WHOLE CARD. Only removable / USB / SD disks are allowed; your system drive is "
                            "blocked. The OS list comes live from Raspberry Pi's servers; images are downloaded, checked "
                            "against their SHA-256, written and read back.")
@@ -4387,7 +4650,7 @@ def run_gui():
     picombo.current(0)
     picombo.pack(side="left", padx=6)
     ttk.Button(pt1, text="Update list now", command=lambda: pi_load()).pack(side="left")
-    pisrc = ttk.Label(pt1, text="")
+    pisrc = SelLabel(pt1, text="")
     pisrc.pack(side="left", padx=8)
     pt1b = ttk.Frame(pitab, padding=(8, 0))
     pt1b.pack(fill="x")
@@ -4417,7 +4680,7 @@ def run_gui():
     pitree.configure(yscrollcommand=pisb.set)
     pisb.pack(side="right", fill="y")
     pitree.pack(side="left", fill="x", expand=True)
-    pidesc = ttk.Label(pitab, text="Pick an operating system.", wraplength=820, justify="left")
+    pidesc = SelLabel(pitab, text="Pick an operating system.", wraplength=820, justify="left")
     pidesc.pack(anchor="w", padx=8)
     pt2 = ttk.Frame(pitab, padding=(8, 4))
     pt2.pack(fill="x")
@@ -4429,7 +4692,7 @@ def run_gui():
     ttk.Button(pt2, text="Use own image file...", command=lambda: pi_pick_custom()).pack(side="left")
     pbtn_page = ttk.Button(pt2, text="Open download page", state="disabled", command=lambda: pi_open_page())
     pbtn_page.pack(side="left", padx=6)
-    picust = ttk.Label(pt2, text="")
+    picust = SelLabel(pt2, text="")
     picust.pack(side="left", padx=8)
 
     sv = lambda k, d="": tk.StringVar(value=pi_saved.get(k, d))
@@ -4487,7 +4750,7 @@ def run_gui():
     ttk.Checkbutton(pib, text="Verify after write", variable=p_verify).pack(side="left", padx=10)
     pipb = ttk.Progressbar(pitab, maximum=100)
     pipb.pack(fill="x", padx=8)
-    pistatus = ttk.Label(pitab, text="Idle")
+    pistatus = SelLabel(pitab, text="Idle")
     pistatus.pack(anchor="w", padx=8)
     pitxt = tk.Text(pitab, font=("Consolas", 9), wrap="none", height=5)
     pitxt.pack(fill="both", expand=True, padx=8, pady=(2, 6))
@@ -4804,7 +5067,7 @@ def run_gui():
     # ---------------- OS Check tab ----------------
     ostab_top = ttk.Frame(ostab, padding=8)
     ostab_top.pack(fill="x")
-    oswarn = tk.Label(ostab_top, justify="left", anchor="w", wraplength=760,
+    oswarn = SelLabel(ostab_top, justify="left", anchor="w", wraplength=760,
                       text="Finds out which operating system is on a card (or in an image file): Raspberry Pi OS (Lite / Desktop / Full, "
                            "32 or 64-bit, Bookworm / Trixie ...), Ubuntu, Android, LibreELEC and more. It only reads - nothing is changed. "
                            "Works on Windows too, even though Windows cannot open the Linux partition.")
@@ -4823,7 +5086,7 @@ def run_gui():
     ttk.Button(osrow, text="Back to the drive", command=lambda: (osimg.set(""), osinfo.config(text=""))).pack(side="left", padx=6)
     ossave = ttk.Button(ostab_top, text="Save report...", state="disabled")
     ossave.pack(anchor="w", pady=(6, 0))
-    osinfo = ttk.Label(ostab_top, text="")
+    osinfo = SelLabel(ostab_top, text="")
     osinfo.pack(anchor="w", pady=(4, 0))
     ostxt = tk.Text(ostab, font=("Consolas", 11), wrap="word")
     ostxt.pack(fill="both", expand=True, padx=8, pady=6)
@@ -4893,7 +5156,7 @@ def run_gui():
     VCOL = {"pend": "#8a8f98", "work": "#3b82c4", "ok": "#2e9e4f", "bad": "#d33a3a", "wrap": "#e08a1e", "slow": "#d6c21f"}
     vtab_top = ttk.Frame(vtab, padding=8)
     vtab_top.pack(fill="x")
-    vwarn = tk.Label(vtab_top, justify="left", anchor="w", wraplength=760,
+    vwarn = SelLabel(vtab_top, justify="left", anchor="w", wraplength=760,
                      text="Checks whether a drive really holds what it claims. It saves the data at many spots, writes random "
                           "data there, reads it back, then puts your original data back. Your files are not touched, but do not "
                           "unplug the drive while it runs. If a run is cut short, use 'Restore from backup'.")
@@ -4917,13 +5180,13 @@ def run_gui():
     vrest.pack(side="left", padx=6)
     vsave = ttk.Button(vrow2, text="Save report...", state="disabled")
     vsave.pack(side="left", padx=6)
-    vleg = ttk.Label(vtab_top, text="grey = waiting   blue = working   green = good   red = bad   orange = overwritten   yellow = slow")
+    vleg = SelLabel(vtab_top, text="grey = waiting   blue = working   green = good   red = bad   orange = overwritten   yellow = slow")
     vleg.pack(anchor="w", pady=(6, 0))
     vcanvas = tk.Canvas(vtab, height=230, highlightthickness=0)
     vcanvas.pack(fill="x", padx=8, pady=(6, 0))
     vprog = ttk.Progressbar(vtab, maximum=100)
     vprog.pack(fill="x", padx=8, pady=(6, 0))
-    vverdict = tk.Label(vtab, text="Pick a removable drive and press Start.", font=("Segoe UI", 12, "bold"), anchor="w")
+    vverdict = SelLabel(vtab, text="Pick a removable drive and press Start.", font=("Segoe UI", 12, "bold"), anchor="w")
     vverdict.pack(fill="x", padx=8, pady=(6, 0))
     vwarn_labels = [vwarn, vverdict]
     vtxt = tk.Text(vtab, font=("Consolas", 10), wrap="word", height=8)
@@ -5146,6 +5409,8 @@ def run_gui():
             t.configure(bg=pal["field"], fg=pal["fg"], insertbackground=pal["fg"],
                         selectbackground=pal["accent"], selectforeground="#ffffff",
                         highlightthickness=1, highlightbackground=pal["border"], highlightcolor=pal["accent"])
+        for lb in sel_labels:
+            lb.configure(bg=pal["bg"], fg=pal["fg"])
         for lb in warn_labels:
             lb.configure(bg=pal["bg"], fg=pal["warn"])
         dev_hint.configure(bg=pal["bg"], fg=pal["dim"])
@@ -5181,7 +5446,7 @@ def run_gui():
     tree.column("info", width=60, stretch=False)
     tree.column("size", width=125, stretch=False)
     tree.pack(fill="both", expand=True, padx=8, pady=6)
-    dev_hint = tk.Label(right, justify="left", wraplength=320, anchor="w",
+    dev_hint = SelLabel(right, justify="left", wraplength=320, anchor="w",
                         text="Click a device to select it in every tab. Right-click for Eject.\n"
                              "Red = system disk (protected). Other colors = removable / USB / SD.")
     dev_hint.pack(fill="x", padx=8)
@@ -5286,7 +5551,7 @@ def run_gui():
     tree.bind("<<TreeviewSelect>>", on_tree_select)
     ttk.Button(dev_btns, text="Refresh now", command=dev_wake.set).pack(side="left")
     ttk.Button(dev_btns, text="Eject", command=lambda: eject_selected()).pack(side="left", padx=6)
-    dev_msg = ttk.Label(right, text="", wraplength=340, justify="left")
+    dev_msg = SelLabel(right, text="", wraplength=340, justify="left")
     dev_msg.pack(fill="x", padx=8)
     eq = queue.Queue()
 
