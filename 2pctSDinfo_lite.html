@@ -51,10 +51,14 @@ a{color:var(--ac)}
  <pre id="log2"></pre>
 </section>
 <section id="t2">
+ <p>Pick the card's small <b>boot</b> drive to see which operating system is on it. Only reads.</p>
+ <button class="go" id="bOs">Choose boot drive &amp; identify</button><pre id="log4"></pre>
+</section>
+<section id="t3">
  <p>SHA-256 / SHA-1 / SHA-512 of a file (for checking a downloaded image). Files up to about 2 GB.</p>
  <input type="file" id="hf"><pre id="log3"></pre>
 </section>
-<section id="t3">
+<section id="t4">
  <p>Official downloads:</p>
  <ul><li><a href="https://www.raspberrypi.com/software/" target="_blank">Raspberry Pi Imager &amp; Raspberry Pi OS</a></li>
  <li><a href="https://www.raspberrypi.com/software/operating-systems/" target="_blank">All Raspberry Pi OS images (Pi 5 / 4 / 3)</a></li>
@@ -64,7 +68,7 @@ a{color:var(--ac)}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-const tabs=["Fill test","Pi first-boot setup","File hash","Links"];
+const tabs=["Fill test","Pi first-boot setup","OS check","File hash","Links"];
 tabs.forEach((n,i)=>{const b=document.createElement("button");b.textContent=n;b.onclick=()=>show(i);$("nav").append(b)});
 function show(i){[...$("nav").children].forEach((b,k)=>b.classList.toggle("on",k==i));tabs.forEach((_,k)=>$("t"+k).classList.toggle("on",k==i))}
 show(0);
@@ -184,6 +188,33 @@ $("bGh").onclick=async()=>{const u=$("pgh").value.trim().replace(/^@/,"");if(!u)
  try{const r=await fetch("https://api.github.com/users/"+encodeURIComponent(u)+"/keys");if(!r.ok)throw new Error(r.status==404?"No such GitHub user":"HTTP "+r.status);
   const k=(await r.json()).map(x=>x.key);if(!k.length)throw new Error("That user has no public keys");$("pkeys").value=k.join("\n");log("log2","Got "+k.length+" key(s) for "+u)}
  catch(e){log("log2","ERROR: "+e.message)}};
+
+/* ---------- OS check ---------- */
+$("bOs").onclick=async()=>{const L=m=>log("log4",m);$("log4").textContent="";
+ if(!window.showDirectoryPicker){alert("Needs Chrome or Edge.");return}
+ let dir;try{dir=await showDirectoryPicker({mode:"read"})}catch(e){return}
+ try{const names=[];for await(const [k] of dir.entries())names.push(k);const low=new Set(names.map(x=>x.toLowerCase()));
+  const rd=async n=>{const k=names.find(x=>x.toLowerCase()===n);return k?await (await (await dir.getFileHandle(k)).getFile()).text():""};
+  const issue=await rd("issue.txt"),cmd=await rd("cmdline.txt"),cfg=await rd("config.txt");
+  const ref=issue.match(/Raspberry Pi reference (\d{4}-\d{2}-\d{2})/),st=issue.match(/stage(\d)/);
+  let os="Unknown (this partition alone is not enough - try the full program for the root partition)";
+  if(/androidboot/.test(cmd)||low.has("ramdisk.img"))os="Android";
+  else if(low.has("dietpi.txt"))os="DietPi";else if(/libreelec/i.test(cmd))os="LibreELEC / CoreELEC";
+  else if(low.has("filesystem.tar.xz"))os="OSMC";else if(low.has("batocera-boot.conf"))os="Batocera";
+  else if(ref||/pi-gen/.test(issue)){const v={2:"Lite",3:"Lite",4:"with Desktop",5:"Full"}[st&&st[1]]||"";
+   os="Raspberry Pi OS "+v+" (build "+(ref?ref[1]:"?")+")"}
+  else if(low.has("user-data")&&low.has("meta-data"))os="Ubuntu (or another cloud-init image)";
+  else if(low.has("config.txt"))os="Raspberry Pi boot partition (system not identified)";
+  L("Operating system : "+os);
+  const m=[];if(low.has("bcm2712-rpi-5-b.dtb")||low.has("kernel_2712.img"))m.push("Pi 5");
+  if(low.has("bcm2711-rpi-4-b.dtb")||low.has("start4.elf"))m.push("Pi 4 / 400 / CM4");
+  if(low.has("bcm2710-rpi-3-b.dtb"))m.push("Pi 3 / Zero 2 W");if(low.has("bcm2709-rpi-2-b.dtb"))m.push("Pi 2");if(low.has("kernel.img"))m.push("Pi 1 / Zero");
+  if(m.length)L("Boots on         : "+m.join(", ")+"\nWorks on Pi 5?   : "+(m.includes("Pi 5")?"YES":"NO"));
+  L("Bits            : "+(low.has("kernel8.img")||/arm_64bit=1/.test(cfg.replace(/ /g,""))?"64-bit kernel":low.has("kernel7l.img")||low.has("kernel7.img")?"32-bit kernel":"?"));
+  const fb=[];if(low.has("user-data"))fb.push("cloud-init user-data");if(low.has("firstrun.sh")||/systemd\.run=/.test(cmd))fb.push("firstrun.sh");
+  if(low.has("userconf.txt"))fb.push("userconf.txt");if(low.has("ssh")||low.has("ssh.txt"))fb.push("SSH flag");
+  L("First-boot setup : "+(fb.join("; ")||"none found"));
+  L("\nFiles on the drive: "+names.slice(0,40).join(", "))}catch(e){L("ERROR: "+e.message)}};
 
 /* ---------- hash ---------- */
 $("hf").onchange=async e=>{const f=e.target.files[0];if(!f)return;$("log3").textContent="Reading "+f.name+" ...\n";

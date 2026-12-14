@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.13  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.14  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.13.py
-CLI:   python 2pctSDinfo_v1.13.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.14.py
+CLI:   python 2pctSDinfo_v1.14.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,17 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.13"
+APP_VERSION = "1.14"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.14", "2026-12-14", [
+        "New OS Check tab (and --identify DRIVE_OR_IMAGE): tells which operating system is on a card or image - Raspberry Pi OS (Lite / Desktop / Full, 32 or 64-bit, Bookworm / Trixie, build date, kernel), Ubuntu, Android / LineageOS, DietPi, LibreELEC, OSMC, Batocera ...",
+        "Shows whether the card boots a Pi 5, whether first-boot setup (user-data / firstrun.sh) is still waiting, and whether the card has been used before",
+        "Reads the partition table plus the FAT boot and ext4 root partitions itself, so it works on Windows too; read-only",
+    ]),
     ("1.13", "2026-11-30", [
         "Runs on Raspberry Pi OS / Linux: device list, Test & Info, Recover, Disk Imager, Validate and the Pi tab work on /dev/sdX and /dev/mmcblkX (asks for the administrator password with pkexec)",
         "Linux safety: the disk that holds / or /boot is protected; the card's partitions are unmounted before raw writes; eject uses udisksctl / eject",
@@ -1692,6 +1697,549 @@ def eject_disk(number, letters, log=print):
 
 
 # ----------------------------------------------------------------------------
+# OS CHECK  (what operating system is on a card or image) - pure Python, read-only
+#   partition table (MBR / GPT) + small FAT and ext2/3/4 readers, so it also works on Windows
+#   where the Linux root partition cannot be opened by the system.
+# ----------------------------------------------------------------------------
+def _u16(b, o):
+    return int.from_bytes(b[o:o + 2], "little")
+
+
+def _u32(b, o):
+    return int.from_bytes(b[o:o + 4], "little")
+
+
+def _u64(b, o):
+    return int.from_bytes(b[o:o + 8], "little")
+
+
+def read_partitions(rd):
+    """-> (scheme, [ {index, type, start, size, name} ])  (512-byte sectors)."""
+    mbr = rd.read_at(0, 512)
+    if len(mbr) < 512 or mbr[510:512] != b"\x55\xaa":
+        return "none", []
+    ents = []
+    for i in range(4):
+        e = mbr[446 + 16 * i: 462 + 16 * i]
+        t, lba, n = e[4], _u32(e, 8), _u32(e, 12)
+        if t and n:
+            ents.append((i + 1, t, lba, n))
+    if any(t == 0xEE for _, t, _, _ in ents):
+        hdr = rd.read_at(512, 512)
+        if hdr[:8] == b"EFI PART":
+            lba, cnt, sz = _u64(hdr, 72), _u32(hdr, 80), _u32(hdr, 84)
+            raw = rd.read_at(lba * 512, min(cnt, 256) * sz)
+            parts = []
+            for i in range(min(cnt, 256)):
+                e = raw[i * sz:(i + 1) * sz]
+                if len(e) < 128 or not any(e[:16]):
+                    continue
+                first, last = _u64(e, 32), _u64(e, 40)
+                parts.append({"index": i + 1, "type": e[:16].hex(), "start": first * 512, "size": (last - first + 1) * 512,
+                              "name": e[56:128].decode("utf-16le", "ignore").split("\0")[0]})
+            return "GPT", parts
+    return "MBR", [{"index": i, "type": t, "start": lba * 512, "size": n * 512, "name": ""} for i, t, lba, n in ents
+                   if t not in (0x05, 0x0F, 0x85)]
+
+
+def sniff_fs(rd, off):
+    b = rd.read_at(off, 4096)
+    if len(b) < 2048:
+        return "unknown"
+    if _u16(b, 1080) == 0xEF53:
+        return "ext"
+    if b[3:11] == b"NTFS    ":
+        return "ntfs"
+    if b[3:11] == b"EXFAT   ":
+        return "exfat"
+    if b[:4] == b"hsqs":
+        return "squashfs"
+    if _u32(b, 1024) == 0xF2F52010:
+        return "f2fs"
+    if b[510:512] == b"\x55\xaa" and (b[82:90] == b"FAT32   " or b[54:59] == b"FAT12" or b[54:59] == b"FAT16"):
+        return "fat"
+    if b[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
+        return "swap"
+    return "unknown"
+
+
+class FatFS:
+    """Minimal read-only FAT12/16/32 reader (long file names included)."""
+
+    def __init__(self, rd, off):
+        self.rd, self.off = rd, off
+        bs = rd.read_at(off, 512)
+        self.bps = _u16(bs, 11)
+        self.spc = bs[13]
+        rsv, nfat, rootent = _u16(bs, 14), bs[16], _u16(bs, 17)
+        total = _u16(bs, 19) or _u32(bs, 32)
+        fatsz = _u16(bs, 22) or _u32(bs, 36)
+        if self.bps not in (512, 1024, 2048, 4096) or not self.spc or self.spc & (self.spc - 1) or not fatsz:
+            raise ValueError("not a FAT file system")
+        self.root_sectors = (rootent * 32 + self.bps - 1) // self.bps
+        self.root_start = rsv + nfat * fatsz
+        self.data_start = self.root_start + self.root_sectors
+        clusters = (total - self.data_start) // self.spc
+        self.kind = "FAT12" if clusters < 4085 else ("FAT16" if clusters < 65525 else "FAT32")
+        self.root_cluster = _u32(bs, 44) if self.kind == "FAT32" else 0
+        self.label = (bs[71:82] if self.kind == "FAT32" else bs[43:54]).decode("latin-1").strip()
+        self.fat = rd.read_at(off + rsv * self.bps, min(fatsz * self.bps, 32 * MB))
+        self.csize = self.spc * self.bps
+
+    def _next(self, c):
+        f = self.fat
+        if self.kind == "FAT32":
+            v = _u32(f, c * 4) & 0x0FFFFFFF if c * 4 + 4 <= len(f) else 0x0FFFFFFF
+            return None if v >= 0x0FFFFFF8 or v < 2 else v
+        if self.kind == "FAT16":
+            v = _u16(f, c * 2) if c * 2 + 2 <= len(f) else 0xFFFF
+            return None if v >= 0xFFF8 or v < 2 else v
+        o = c + c // 2
+        v = _u16(f, o) if o + 2 <= len(f) else 0xFFF
+        v = v >> 4 if c & 1 else v & 0xFFF
+        return None if v >= 0xFF8 or v < 2 else v
+
+    def _chain(self, c, limit_bytes):
+        out, n = [], 0
+        while c is not None and n * self.csize < limit_bytes and n < 1 << 20:
+            out.append(c)
+            c = self._next(c)
+            n += 1
+        return out
+
+    def _cluster_data(self, c):
+        return self.rd.read_at(self.off + (self.data_start + (c - 2) * self.spc) * self.bps, self.csize)
+
+    def _dir_bytes(self, cluster):
+        if cluster == 0 and self.kind != "FAT32":
+            return self.rd.read_at(self.off + self.root_start * self.bps, self.root_sectors * self.bps)
+        return b"".join(self._cluster_data(c) for c in self._chain(cluster or self.root_cluster, 4 * MB))
+
+    def listdir(self, cluster=0):
+        data = self._dir_bytes(cluster)
+        res, lfn = [], []
+        for i in range(0, len(data) - 31, 32):
+            e = data[i:i + 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5:
+                lfn = []
+                continue
+            if e[11] == 0x0F:
+                lfn.insert(0, e[1:11] + e[14:26] + e[28:32])
+                continue
+            if e[11] & 0x08:
+                lfn = []
+                continue
+            name = (b"".join(lfn).decode("utf-16le", "ignore").split("\0")[0] if lfn else
+                    (e[:8].decode("latin-1").rstrip() + ("." + e[8:11].decode("latin-1").rstrip() if e[8:11].strip() else "")))
+            lfn = []
+            if name in (".", ".."):
+                continue
+            res.append({"name": name, "dir": bool(e[11] & 0x10), "cluster": _u16(e, 26) | _u16(e, 20) << 16, "size": _u32(e, 28)})
+        return res
+
+    def find(self, path):
+        cluster, ent = 0, None
+        for part in [p for p in path.replace("\\", "/").split("/") if p]:
+            ent = next((x for x in self.listdir(cluster) if x["name"].lower() == part.lower()), None)
+            if not ent:
+                return None
+            cluster = ent["cluster"]
+        return ent
+
+    def read(self, path, limit=65536):
+        ent = self.find(path)
+        if not ent or ent["dir"]:
+            return None
+        data = b"".join(self._cluster_data(c) for c in self._chain(ent["cluster"], min(ent["size"], limit)))
+        return data[:min(ent["size"], limit)]
+
+    def names(self):
+        return [x["name"] for x in self.listdir(0)]
+
+
+class Ext4FS:
+    """Minimal read-only ext2/3/4 reader (extents, block maps, symlinks, directories)."""
+
+    def __init__(self, rd, off):
+        self.rd, self.off = rd, off
+        sb = rd.read_at(off + 1024, 1024)
+        if _u16(sb, 56) != 0xEF53:
+            raise ValueError("not ext")
+        self.sb = sb
+        self.bs = 1024 << _u32(sb, 24)
+        self.ipg = _u32(sb, 40)
+        self.isz = _u16(sb, 88) if _u32(sb, 76) >= 1 else 128
+        self.first = _u32(sb, 20)
+        self.is64 = bool(_u32(sb, 96) & 0x80)
+        self.dsz = _u16(sb, 254) if self.is64 and _u16(sb, 254) >= 64 else 32
+        self.label = sb[120:136].split(b"\0")[0].decode("latin-1")
+        self.blocks_total = _u32(sb, 4) | (_u32(sb, 0x150) << 32 if self.is64 else 0)
+        self.mount_count = _u16(sb, 0x34)
+        self.mtime, self.mkfs_time = _u32(sb, 0x2C), _u32(sb, 0x108)
+        self.last_mounted = sb[136:200].split(b"\0")[0].decode("latin-1")
+        self.kind = "ext4" if _u32(sb, 96) & 0x40 or _u32(sb, 100) & 0x40 else ("ext3" if _u32(sb, 92) & 4 else "ext2")
+
+    def _blk(self, n, count=1):
+        return self.rd.read_at(self.off + n * self.bs, self.bs * count)
+
+    def inode(self, n):
+        g, i = divmod(n - 1, self.ipg)
+        gd = self.rd.read_at(self.off + (self.first + 1) * self.bs + g * self.dsz, self.dsz)
+        table = _u32(gd, 8) | (_u32(gd, 0x28) << 32 if self.dsz >= 64 else 0)
+        d = self.rd.read_at(self.off + table * self.bs + i * self.isz, self.isz)
+        return {"mode": _u16(d, 0), "size": _u32(d, 4) | _u32(d, 0x6C) << 32, "flags": _u32(d, 0x20), "blocks": _u32(d, 0x1C), "iblock": d[40:100]}
+
+    def _extents(self, node, out, depth=0):
+        if _u16(node, 0) != 0xF30A or depth > 6:
+            return
+        n, dp = _u16(node, 2), _u16(node, 6)
+        for k in range(n):
+            e = node[12 + 12 * k: 24 + 12 * k]
+            if len(e) < 12:
+                break
+            if dp == 0:
+                ln = _u16(e, 4)
+                out.append((_u32(e, 0), ln - 32768 if ln > 32768 else ln, _u32(e, 8) | _u16(e, 6) << 32))
+            else:
+                self._extents(self._blk(_u32(e, 4) | _u16(e, 8) << 32), out, depth + 1)
+
+    def _blockmap(self, ib, nblocks):
+        ptrs = [_u32(ib, 4 * i) for i in range(15)]
+        per = self.bs // 4
+        out = list(ptrs[:12])
+
+        def ind(b, lvl):
+            if not b:
+                return [0] * (per ** lvl)
+            raw = self._blk(b)
+            r = []
+            for k in range(per):
+                p = _u32(raw, 4 * k)
+                r += [p] if lvl == 1 else ind(p, lvl - 1)
+                if len(r) >= nblocks:
+                    break
+            return r
+        for lvl, p in ((1, ptrs[12]), (2, ptrs[13]), (3, ptrs[14])):
+            if len(out) >= nblocks:
+                break
+            out += ind(p, lvl)
+        return out
+
+    def read_inode(self, ino, limit=65536):
+        size = min(ino["size"], limit)
+        if size <= 0:
+            return b""
+        if ino["mode"] & 0xF000 == 0xA000 and ino["size"] < 60 and ino["blocks"] == 0:      # fast symlink
+            return ino["iblock"][:ino["size"]]
+        nb = (size + self.bs - 1) // self.bs
+        if ino["flags"] & 0x10000000:                       # inline data
+            return ino["iblock"][:size]
+        buf = bytearray(nb * self.bs)
+        if ino["flags"] & 0x80000:
+            ext = []
+            self._extents(ino["iblock"], ext)
+            for lb, ln, ph in ext:
+                if lb >= nb:
+                    continue
+                ln = min(ln, nb - lb)
+                buf[lb * self.bs:(lb + ln) * self.bs] = self._blk(ph, ln)
+        else:
+            for lb, ph in enumerate(self._blockmap(ino["iblock"], nb)[:nb]):
+                if ph:
+                    buf[lb * self.bs:(lb + 1) * self.bs] = self._blk(ph)
+        return bytes(buf[:size])
+
+    def listdir(self, ino):
+        data = self.read_inode(ino, 8 * MB)
+        res, o = [], 0
+        while o + 8 <= len(data):
+            n, rl, nl, ft = _u32(data, o), _u16(data, o + 4), data[o + 6], data[o + 7]
+            if rl < 8 or o + rl > len(data):
+                o = (o // self.bs + 1) * self.bs
+                continue
+            if n and nl:
+                nm = data[o + 8:o + 8 + nl].decode("utf-8", "replace")
+                if nm not in (".", ".."):
+                    res.append((nm, n))
+            o += rl
+        return res
+
+    def lookup(self, path, follow=True, _depth=0):
+        cur, parts = 2, [p for p in path.split("/") if p]
+        while parts:
+            ino = self.inode(cur)
+            if ino["mode"] & 0xF000 != 0x4000:
+                return None
+            name = parts.pop(0)
+            nxt = next((n for nm, n in self.listdir(ino) if nm == name), None)
+            if not nxt:
+                return None
+            cur = nxt
+            ni = self.inode(cur)
+            if ni["mode"] & 0xF000 == 0xA000 and (follow or parts):
+                if _depth > 8:
+                    return None
+                tgt = self.read_inode(ni, 4096).decode("utf-8", "replace")
+                base = "/" + "/".join(path.split("/")[:len([p for p in path.split("/") if p]) - len(parts) - 1])
+                full = tgt if tgt.startswith("/") else os.path.normpath(base + "/" + tgt).replace("\\", "/")
+                rest = "/".join(parts)
+                return self.lookup(full + ("/" + rest if rest else ""), follow, _depth + 1)
+        return cur
+
+    def read(self, path, limit=65536):
+        n = self.lookup(path)
+        if not n:
+            return None
+        ino = self.inode(n)
+        return self.read_inode(ino, limit) if ino["mode"] & 0xF000 == 0x8000 else None
+
+    def exists(self, path):
+        return self.lookup(path) is not None
+
+    def names(self, path):
+        n = self.lookup(path)
+        if not n:
+            return []
+        ino = self.inode(n)
+        return [nm for nm, _ in self.listdir(ino)] if ino["mode"] & 0xF000 == 0x4000 else []
+
+
+def _kv(text):
+    d = {}
+    for ln in (text or "").splitlines():
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k, v = ln.split("=", 1)
+            d[k.strip()] = v.strip().strip('"').strip("'")
+    return d
+
+
+def _txt(b):
+    return b.decode("utf-8", "replace") if b else ""
+
+
+def identify_os(src, log=print):
+    """Look inside a card / disk / image and work out which operating system is on it. Read-only."""
+    rd = RawReader(src)
+    try:
+        r = {"size": rd.size, "parts": [], "os": "Unknown", "notes": [], "facts": []}
+        scheme, parts = read_partitions(rd)
+        r["scheme"] = scheme
+        fats, exts = [], []
+        for p in parts:
+            p["fs"] = sniff_fs(rd, p["start"])
+            r["parts"].append(p)
+            try:
+                if p["fs"] == "fat":
+                    p["obj"] = FatFS(rd, p["start"])
+                    p["label"] = p["obj"].label
+                    fats.append(p)
+                elif p["fs"] == "ext":
+                    p["obj"] = Ext4FS(rd, p["start"])
+                    p["label"] = p["obj"].label
+                    exts.append(p)
+            except Exception as e:                           # damaged file system - keep going
+                r["notes"].append("Partition %d looks damaged (%s)." % (p["index"], e))
+        if not parts:
+            r["notes"].append("No partition table found - blank, or not a card with an operating system.")
+            return r
+        # ---- boot partition facts
+        boot = next((p for p in fats if any(n.lower() in ("config.txt", "cmdline.txt", "kernel8.img", "start4.elf", "bootcode.bin")
+                                            for n in p["obj"].names())), fats[0] if fats else None)
+        names = set()
+        cmdline = issue = config = ""
+        if boot:
+            fs = boot["obj"]
+            names = {n.lower() for n in fs.names()}
+            r["boot"] = boot
+            cmdline, issue, config = _txt(fs.read("cmdline.txt")), _txt(fs.read("issue.txt")), _txt(fs.read("config.txt", 32768))
+        low = lambda s: s.lower()
+        # ---- root file system facts
+        osr, rpi_issue, rootp, fsr = {}, "", None, None
+        build_prop = ""
+        for p in exts:
+            fs = p["obj"]
+            try:
+                txt = fs.read("/etc/os-release") or fs.read("/usr/lib/os-release")
+                if txt:
+                    osr, rootp, fsr = _kv(_txt(txt)), p, fs
+                    rpi_issue = _txt(fs.read("/etc/rpi-issue"))
+                    break
+                bp = fs.read("/system/build.prop", 262144) or fs.read("/build.prop", 262144)
+                if bp:
+                    build_prop, rootp, fsr = _txt(bp), p, fs
+                    break
+            except Exception as e:
+                r["notes"].append("Could not read partition %d (%s)." % (p["index"], e))
+        r["root"] = rootp
+        facts = r["facts"]
+        # ---- Raspberry Pi issue.txt
+        import re as _re
+        ref = _re.search(r"Raspberry Pi reference (\d{4}-\d{2}-\d{2})", issue or rpi_issue)
+        stage = _re.search(r"stage(\d)", (issue or rpi_issue))
+        gen = "pi-gen" in (issue or rpi_issue)
+        variant = {"2": "Lite", "3": "Lite", "4": "with Desktop", "5": "Full (recommended software)"}.get(stage.group(1) if stage else "", "")
+        # ---- 32 / 64 bit
+        bits = ""
+        if fsr:
+            try:
+                if fsr.exists("/usr/lib/aarch64-linux-gnu") or fsr.exists("/lib/ld-linux-aarch64.so.1"):
+                    bits = "64-bit"
+                elif fsr.exists("/usr/lib/arm-linux-gnueabihf") or fsr.exists("/usr/lib/arm-linux-gnueabi"):
+                    bits = "32-bit"
+            except Exception:
+                pass
+        if not bits:
+            bits = "64-bit" if ("kernel8.img" in names or "arm_64bit=1" in config.replace(" ", "")) else ("32-bit" if names else "")
+        r["bits"] = bits
+        ident = low(osr.get("ID", ""))
+        like = low(osr.get("ID_LIKE", ""))
+        pretty = osr.get("PRETTY_NAME", "")
+        code = osr.get("VERSION_CODENAME", "")
+        # ---- decide
+        if "androidboot" in cmdline or "ramdisk.img" in names or build_prop:
+            bpd = _kv(build_prop)
+            ver = bpd.get("ro.build.version.release", "")
+            lin = bpd.get("ro.lineage.version", "") or bpd.get("ro.modversion", "")
+            r["os"] = "Android" + (" " + ver if ver else "") + (" - LineageOS " + lin if lin else "")
+            for k, label in (("ro.build.display.id", "Build"), ("ro.product.model", "Device model"), ("ro.build.version.security_patch", "Security patch")):
+                if bpd.get(k):
+                    facts.append((label, bpd[k]))
+        elif "dietpi.txt" in names:
+            r["os"] = "DietPi" + (" (Debian %s)" % code if code else "")
+        elif "libreelec" in low(cmdline) or ("kernel" in names and "system" in names and not exts):
+            r["os"] = "LibreELEC / CoreELEC (Kodi media centre)"
+        elif "filesystem.tar.xz" in names or "osmc" in low(cmdline):
+            r["os"] = "OSMC (Kodi media centre)"
+        elif "batocera" in low(boot["label"] if boot else "") or "batocera" in names or "batocera-boot.conf" in names:
+            r["os"] = "Batocera (retro gaming)"
+        elif "recalbox-boot.conf" in names or "recalbox" in names:
+            r["os"] = "Recalbox (retro gaming)"
+        elif ident == "ubuntu":
+            r["os"] = (pretty or "Ubuntu") + (" " + bits if bits else "")
+        elif ident == "kali":
+            r["os"] = pretty or "Kali Linux"
+        elif ident in ("raspbian", "debian") and (ref or "raspberrypi" in "".join(names) or rpi_issue or gen) or (ref and gen):
+            base = "Raspberry Pi OS"
+            r["os"] = "%s%s%s%s" % (base, " " + variant if variant else "", " (%s)" % bits if bits else "",
+                                    ' - Debian %s "%s"' % (osr.get("VERSION_ID", ""), code) if code else "")
+        elif pretty:
+            r["os"] = pretty + (" (%s)" % bits if bits else "")
+        elif boot and ({"kernel8.img", "kernel7l.img", "start4.elf", "config.txt"} & names):
+            r["os"] = "Raspberry Pi bootable card (the root partition is not readable, so the exact system is unknown)"
+        elif "riscos" in names or "!boot" in names:
+            r["os"] = "RISC OS"
+        if osr.get("VERSION"):
+            facts.append(("Version", osr.get("VERSION")))
+        if ref:
+            facts.append(("Image build date", ref.group(1) + ("  (pi-gen stage %s)" % stage.group(1) if stage else "")))
+        elif osr.get("BUILD_ID"):
+            facts.append(("Build id", osr["BUILD_ID"]))
+        # kernel versions
+        if fsr:
+            try:
+                mods = sorted(fsr.names("/lib/modules"))
+                if mods:
+                    facts.append(("Kernel(s)", ", ".join(mods[:4])))
+                if "raspberrypi" in "".join(low(n) for n in mods) or "+rpt" in "".join(mods) or "rpi" in "".join(mods):
+                    pass
+            except Exception:
+                pass
+            try:
+                desk = [x for x in ("/usr/bin/labwc", "/usr/bin/wayfire", "/usr/bin/startlxde-pi", "/usr/bin/lxsession", "/usr/bin/lightdm", "/usr/bin/startx") if fsr.exists(x)]
+                if desk:
+                    wm = "labwc (Wayland)" if "/usr/bin/labwc" in desk else ("Wayfire (Wayland)" if "/usr/bin/wayfire" in desk else "X11 / LXDE")
+                    facts.append(("Desktop", "yes - " + wm))
+                elif ident:
+                    facts.append(("Desktop", "no (command line only)"))
+                if fsr.exists("/usr/lib/libreoffice") or fsr.exists("/usr/bin/libreoffice"):
+                    facts.append(("Recommended software", "LibreOffice etc. is installed (Full image)"))
+                hn = _txt(fsr.read("/etc/hostname", 256)).strip()
+                if hn:
+                    facts.append(("Host name", hn))
+                us = [n for n in fsr.names("/home")]
+                if us:
+                    facts.append(("User folders in /home", ", ".join(us[:6])))
+            except Exception:
+                pass
+        # which Pi models can boot it
+        if boot:
+            models = []
+            if "bcm2712-rpi-5-b.dtb" in names or "kernel_2712.img" in names:
+                models.append("Pi 5")
+            if "bcm2711-rpi-4-b.dtb" in names or "start4.elf" in names:
+                models.append("Pi 4 / 400 / CM4")
+            if "bcm2710-rpi-3-b.dtb" in names or "bcm2837-rpi-3-b.dtb" in names:
+                models.append("Pi 3 / Zero 2 W")
+            if "bcm2709-rpi-2-b.dtb" in names:
+                models.append("Pi 2")
+            if "bcm2708-rpi-b.dtb" in names or "kernel.img" in names:
+                models.append("Pi 1 / Zero")
+            if models:
+                facts.append(("Boots on", ", ".join(models)))
+                r["pi5"] = "Pi 5" in models
+            elif any(n.startswith(("bcm27", "kernel")) or n in ("start4.elf", "bootcode.bin") for n in names):
+                r["pi5"] = False
+                facts.append(("Boots on", "older Raspberry Pi boards only"))
+            # first-boot setup
+            fb = []
+            if "user-data" in names:
+                ud = _txt(boot["obj"].read("user-data", 16384))
+                fb.append("cloud-init user-data" + (" (sets hostname/user/Wi-Fi)" if ("hostname" in ud or "users:" in ud) else ""))
+            if "firstrun.sh" in names or "systemd.run=" in cmdline:
+                fb.append("firstrun.sh (applied at first boot)")
+            if "userconf.txt" in names or "userconf" in names:
+                fb.append("userconf.txt (first user + password)")
+            if "ssh" in names or "ssh.txt" in names:
+                fb.append("SSH will be enabled (ssh flag file)")
+            if "wpa_supplicant.conf" in names or "network-config" in names:
+                fb.append("Wi-Fi settings")
+            facts.append(("First-boot setup waiting", "; ".join(fb) if fb else "none found (already used, or not set up)"))
+        # has it been booted?
+        if rootp:
+            e = rootp["obj"]
+            end = rootp["start"] + rootp["size"]
+            facts.append(("Root partition", "%s  %s  label \"%s\"" % (e.kind, fmt_size(rootp["size"]), e.label)))
+            expanded = end >= rd.size - 8 * MB
+            facts.append(("Used before?", ("yes - " if e.mount_count else "") +
+                          ("mounted %d times" % e.mount_count if e.mount_count else "never mounted - fresh image") +
+                          (", last on " + time.strftime("%Y-%m-%d", time.localtime(e.mtime)) if e.mtime else "") +
+                          ("; partition already expanded to the whole card" if expanded else "; not yet expanded to fill the card")))
+        if boot:
+            fo = boot["obj"]
+            facts.append(("Boot partition", "%s  %s  label \"%s\"" % (fo.kind, fmt_size(boot["size"]), fo.label)))
+        if r["os"] == "Unknown" and parts:
+            r["notes"].append("Could not recognise the operating system. Partitions: " +
+                              ", ".join("%d=%s" % (p["index"], p["fs"]) for p in parts))
+        for p in parts:
+            p.pop("obj", None)
+        r.pop("boot", None)
+        r.pop("root", None)
+        return r
+    finally:
+        rd.close()
+
+
+def os_report(r, name=""):
+    L = ["%s - OS check (%s)" % (APP_TITLE, time.strftime("%Y-%m-%d %H:%M"))]
+    if name:
+        L.append("Source: " + name)
+    L += ["", "Operating system : " + r["os"]]
+    for k, v in r["facts"]:
+        L.append("%-17s: %s" % (k, v))
+    if "pi5" in r:
+        L.append("%-17s: %s" % ("Works on Pi 5?", "YES" if r["pi5"] else "NO - this card will not boot a Raspberry Pi 5"))
+    L += ["", "Size %s, partition table: %s" % (fmt_size(r["size"]), r.get("scheme", "?"))]
+    for p in r["parts"]:
+        L.append("  %d: %-9s %-10s %s%s" % (p["index"], p.get("fs", "?"), fmt_size(p["size"]), "at " + fmt_size(p["start"]),
+                                           "  \"%s\"" % p["label"] if p.get("label") else ""))
+    for n in r["notes"]:
+        L.append("Note: " + n)
+    return "\n".join(L) + "\n"
+
+
+# ----------------------------------------------------------------------------
 # LINUX / RASPBERRY PI OS BACKEND  (lsblk based; same dict shapes as the Windows code)
 # ----------------------------------------------------------------------------
 def drive_key(dev):
@@ -2765,12 +3313,14 @@ def run_gui():
     ptab = ttk.Frame(nb)
     pitab = ttk.Frame(nb)
     vtab = ttk.Frame(nb)
+    ostab = ttk.Frame(nb)
     atab = ttk.Frame(nb)
     nb.add(tab, text="  Test & Info  ")
     nb.add(rtab, text="  Recover deleted files  ")
     nb.add(itab, text="  Disk Imager  ")
     nb.add(ptab, text="  Partitions  ")
     nb.add(pitab, text="  Pi  ")
+    nb.add(ostab, text="  OS Check  ")
     nb.add(vtab, text="  Validate  ")
     nb.add(atab, text="  About  ")
     q = queue.Queue()
@@ -4226,6 +4776,91 @@ def run_gui():
     root.after(400, pi_load)
 
 
+    # ---------------- OS Check tab ----------------
+    ostab_top = ttk.Frame(ostab, padding=8)
+    ostab_top.pack(fill="x")
+    oswarn = tk.Label(ostab_top, justify="left", anchor="w", wraplength=760,
+                      text="Finds out which operating system is on a card (or in an image file): Raspberry Pi OS (Lite / Desktop / Full, "
+                           "32 or 64-bit, Bookworm / Trixie ...), Ubuntu, Android, LibreELEC and more. It only reads - nothing is changed. "
+                           "Works on Windows too, even though Windows cannot open the Linux partition.")
+    oswarn.pack(fill="x")
+    osrow = ttk.Frame(ostab_top)
+    osrow.pack(fill="x", pady=(8, 0))
+    ttk.Label(osrow, text="Drive:").pack(side="left")
+    oscombo = ttk.Combobox(osrow, state="readonly", width=36)
+    oscombo.pack(side="left", padx=6)
+    osimg = tk.StringVar()
+    osbtn = ttk.Button(osrow, text="Identify OS")
+    osbtn.pack(side="left", padx=6)
+    ttk.Button(osrow, text="Use an image file...",
+               command=lambda: (osimg.set(filedialog.askopenfilename(title="Disk image", filetypes=[("Disk images", "*.img *.iso *.bin *.raw"), ("All files", "*.*")]) or osimg.get()),
+                                osinfo.config(text=("Using image: " + osimg.get()) if osimg.get() else ""))).pack(side="left")
+    ttk.Button(osrow, text="Back to the drive", command=lambda: (osimg.set(""), osinfo.config(text=""))).pack(side="left", padx=6)
+    ossave = ttk.Button(ostab_top, text="Save report...", state="disabled")
+    ossave.pack(anchor="w", pady=(6, 0))
+    osinfo = ttk.Label(ostab_top, text="")
+    osinfo.pack(anchor="w", pady=(4, 0))
+    ostxt = tk.Text(ostab, font=("Consolas", 11), wrap="word")
+    ostxt.pack(fill="both", expand=True, padx=8, pady=6)
+    osq = queue.Queue()
+    osstate = {"report": "", "busy": False}
+
+    def os_run():
+        if osstate["busy"]:
+            return
+        src = osimg.get().strip()
+        name = src
+        if not src:
+            sel = oscombo.get().strip()
+            key = next((d[0] for d in drives if d[1] == sel), None)
+            if not key:
+                messagebox.showinfo(APP_NAME, "Pick a drive first (or choose an image file).")
+                return
+            name = sel
+            try:
+                src = resolve_disk(drive_key(key))["path"]
+            except Exception as e:
+                messagebox.showerror(APP_NAME, str(e))
+                return
+        osstate["busy"] = True
+        osbtn.config(state="disabled")
+        ostxt.delete("1.0", "end")
+        ostxt.insert("end", "Reading the card...\n")
+
+        def work():
+            try:
+                osq.put(("ok", os_report(identify_os(src), name)))
+            except Exception as e:
+                osq.put(("err", "ERROR: %s" % e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def os_save():
+        if not osstate["report"]:
+            return
+        fn = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="os_check.txt")
+        if fn:
+            with open(fn, "w", encoding="utf-8") as fh:
+                fh.write(osstate["report"])
+
+    def os_poll():
+        try:
+            while True:
+                k, v = osq.get_nowait()
+                ostxt.delete("1.0", "end")
+                ostxt.insert("end", v)
+                osstate["busy"] = False
+                osbtn.config(state="normal")
+                if k == "ok":
+                    osstate["report"] = v
+                    ossave.config(state="normal")
+        except queue.Empty:
+            pass
+        root.after(250, os_poll)
+
+    osbtn.config(command=os_run)
+    ossave.config(command=os_save)
+    os_poll()
+
     # ---------------- Validate tab (ValiDrive-style) ----------------
     vstate = {"busy": False, "cells": [], "res": None, "disk": None}
     vstop = threading.Event()
@@ -4439,8 +5074,8 @@ def run_gui():
     theme_var = tk.StringVar(value=theme0 if theme0 in THEMES else "Light")
     style = ttk.Style()
     orig_theme = style.theme_use()
-    text_widgets = [txt, rtxt, itxt, atxt, ptxt, pitxt, pkey, vtxt]
-    warn_labels = [warn, iwarn, piwarn, vwarn]
+    text_widgets = [txt, rtxt, itxt, atxt, ptxt, pitxt, pkey, vtxt, ostxt]
+    warn_labels = [warn, iwarn, piwarn, vwarn, oswarn]
     pal_light = {"bg": style.lookup("TFrame", "background") or "#f0f0f0", "fg": "#000000", "field": "#ffffff",
                  "warn": "#b00020", "ok": "#1b7f3b", "dim": "#666666", "accent": "#3b82c4", "border": "#a0a0a0"}
 
@@ -4494,7 +5129,7 @@ def run_gui():
         tree.tag_configure("usb", foreground=pal["ok"])
         tree.tag_configure("sys", foreground=pal["warn"])
         tree.tag_configure("fix", foreground=pal["fg"])
-        for c in (combo, rcombo, icombo, pdcombo, picombo, tcombo, vdisk, vsamp):               # drop-down list colours
+        for c in (combo, rcombo, icombo, pdcombo, picombo, tcombo, vdisk, vsamp, oscombo):               # drop-down list colours
             try:
                 c.tk.eval("set pd [ttk::combobox::PopdownWindow %s]; $pd.f.l configure -background %s "
                           "-foreground %s -selectbackground %s" % (c, pal["field"], pal["fg"], pal["accent"]))
@@ -4551,10 +5186,10 @@ def run_gui():
     def apply_drives(new):
         nonlocal drives
         old = {d[1]: d[0] for d in drives}
-        sel = {c: old.get(c.get()) for c in (combo, rcombo, icombo, pdcombo)}
+        sel = {c: old.get(c.get()) for c in (combo, rcombo, icombo, pdcombo, oscombo)}
         drives = new
         vals = [d[1] for d in drives]
-        for c in (combo, rcombo, icombo, pdcombo):
+        for c in (combo, rcombo, icombo, pdcombo, oscombo):
             c["values"] = vals
             path = sel[c]
             idx = next((i for i, d in enumerate(drives) if d[0] == path), None)
@@ -4605,7 +5240,7 @@ def run_gui():
     def pick_letter(letter):
         for i, d in enumerate(drives):
             if (d[0][:1].upper() == letter.upper()) if IS_WIN else (d[0] == letter):
-                for c in (combo, rcombo, icombo, pdcombo):
+                for c in (combo, rcombo, icombo, pdcombo, oscombo):
                     c.current(i)
                 custom["path"] = None
                 return
@@ -4777,21 +5412,31 @@ def main():
     ap.add_argument("--label", default="", help="volume label for --format")
     ap.add_argument("--cluster", type=int, default=0, help="cluster size in bytes for --format (0 = default)")
     ap.add_argument("--full", action="store_true", help="full (not quick) format with --format")
+    ap.add_argument("--identify", metavar="DRIVE_OR_IMAGE", help="tell which operating system is on a card, disk or image file (read-only)")
     ap.add_argument("--validate", metavar="DRIVE", help="ValiDrive-style fake-capacity check of the disk behind DRIVE (writes temporarily, restores)")
     ap.add_argument("--samples", type=int, default=576, help="number of spots for --validate")
     ap.add_argument("--restore-backup", metavar="DRIVE", help="restore data saved by an interrupted --validate")
     ap.add_argument("--version", action="version", version=APP_TITLE)
     ap.add_argument("--no-admin", action="store_true", help="do not ask for administrator rights")
     a = ap.parse_args()
-    needs_admin = (not a.cli or a.image or a.recover or a.write_image or a.verify or a.eject or a.format or a.validate or a.restore_backup) and not a.hash
+    needs_admin = (not a.cli or a.image or a.recover or a.write_image or a.verify or a.eject or a.format or a.validate or a.restore_backup or (a.identify and not os.path.isfile(a.identify))) and not a.hash
     if needs_admin and not a.no_admin and not is_admin():
         if relaunch_as_admin():
             return                               # elevated copy is running
-    if not (a.cli or a.image or a.recover or a.write_image or a.verify or a.hash or a.eject or a.format or a.validate or a.restore_backup):
+    if not (a.cli or a.image or a.recover or a.write_image or a.verify or a.hash or a.eject or a.format or a.validate or a.restore_backup or a.identify):
         hide_own_console()
     if a.hash:
         for k, v in hash_file(a.hash).items():
             print(f"{k:7s}: {v}")
+    elif a.identify:
+        src = a.identify
+        if not os.path.isfile(src):
+            src = resolve_disk(src)["path"]
+        rep_ = os_report(identify_os(src), a.identify)
+        print(rep_)
+        if a.report:
+            open(a.report, "w", encoding="utf-8").write(rep_)
+        sys.exit(0)
     elif a.validate or a.restore_backup:
         d = resolve_disk(a.validate or a.restore_backup)
         if not d["safe"]:
