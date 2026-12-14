@@ -1,10 +1,10 @@
 # NEED PYTHON? Download the Windows installer here (copy and paste into your browser): https://www.python.org/downloads/windows/
 # On the first installer screen tick "Add python.exe to PATH", click Install Now, then double-click this file (2pctSDinfo).
 r"""
-2%SDinfo  v1.14.1  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
+2%SDinfo  v1.14.2  -  Micro SD / SD card / USB drive checker, imager and recovery tool (Windows).
 
-GUI:   python 2pctSDinfo_v1.14.1.py
-CLI:   python 2pctSDinfo_v1.14.1.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
+GUI:   python 2pctSDinfo_v1.14.2.py
+CLI:   python 2pctSDinfo_v1.14.2.py --cli E:\ --mode quick|full [--size MB] [--report out.txt]
 
 What it does
   1. CARD INFO      label, filesystem, size, free space, serial, reader/bus type, model,
@@ -42,12 +42,15 @@ IS_WIN = sys.platform.startswith("win")
 # App identity and version history  (add a new entry at the TOP of CHANGELOG for each release)
 # ----------------------------------------------------------------------------
 APP_NAME = "2%SDinfo"
-APP_VERSION = "1.14.1"
+APP_VERSION = "1.14.2"
 APP_TAG = "v" + APP_VERSION
 APP_TITLE = f"{APP_NAME} {APP_TAG}"
 APP_TAGLINE = "SD card & USB drive checker, disk imager and deleted-file recovery"
 APP_REPO = "https://github.com/KRAN-K/2pctExternalInfo"
 CHANGELOG = [
+    ("1.14.2", "2026-12-14", [
+        "OS Check: recognises Android ROM / OTA package files (system.new.dat.br, BOOT.IMG ...) on a data card",
+    ]),
     ("1.14.1", "2026-12-14", [
         "OS Check: a card with only a plain FAT partition is reported as 'no operating system (data card)' and its top-level files are listed",
     ]),
@@ -2222,7 +2225,13 @@ def identify_os(src, log=print):
                 pass
         if r["os"] == "Unknown" and parts:
             only_fat = all(p["fs"] in ("fat", "exfat", "ntfs") for p in parts)
-            if only_fat:
+            rom = [n for n in names if n.startswith(("system.new.dat", "vendor.new.dat", "payload.bin", "system.img", "super.img")) or n == "boot.img"]
+            if rom and only_fat:
+                r["os"] = "None installed - the card holds Android ROM / update files (a flashable package), not a bootable system"
+                facts.append(("Android package files", ", ".join(sorted(rom))))
+                r["notes"].append("These files (system.new.dat.br, vendor.new.dat.br, BOOT.IMG, *.transfer.list) are what a custom recovery "
+                                  "(TWRP / OrangeFox) or the device's updater installs. The card itself will not boot.")
+            elif only_fat:
                 r["os"] = "None - this looks like a plain data card (no Raspberry Pi boot files and no Linux partition)"
                 r["notes"].append("To use it in a Pi, write an operating system to it (Pi tab or Disk Imager). This only reads the card.")
             else:
